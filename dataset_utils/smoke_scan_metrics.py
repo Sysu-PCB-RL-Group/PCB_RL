@@ -249,7 +249,10 @@ def t5_manifest(out: str, manifest: str) -> None:
             pass
 
     if not matched:
-        record("T5 manifest 对拍", "WARN", "抽样板在 manifest 里一个都没匹配上（board 名不一致？）")
+        sample = [(_board_dir(r.get("rel", "")) or "?")[:40] for r in rows[:3]]
+        mk = list(mm.keys())[:2]
+        record("T5 manifest 对拍", "WARN",
+               f"抽样板在 manifest 里一个都没匹配上｜我方板名示例 {sample}｜manifest 板名示例 {mk}")
         return
 
     agg: Dict[str, List[int]] = {}
@@ -316,7 +319,13 @@ REF_FIELDS: List[str] = [
 
 
 def _board_dir(rel: str) -> str:
-    return (rel or "").replace("\\", "/").split("/")[0]
+    """板标识 = 文件名去掉 `.kicad_pcb` 扩展名。
+
+    **不用路径首段**：服务器数据是三层结构 `level_X/<板名>/<板名>.kicad_pcb`，
+    首段是 level 目录名（level_1_beginner 等），与 manifest 的 `board` 字段对不上。
+    """
+    base = os.path.basename((rel or "").replace("\\", "/"))
+    return os.path.splitext(base)[0]
 
 
 def t7_reference(out: str, ref_scan: str, ref_extra: str = "") -> None:
