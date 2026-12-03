@@ -1,17 +1,88 @@
-此目录存放 PCB RL 项目的训练/推理数据与生成产物。
+此目录存放 PCB 数据集、构建指标分布图与相关交付物。
 
-## 目录结构
-- kicad-native-batch/   立创 EDA 导出的真实 KiCad 项目（.kicad_pcb），供训练循环扫描。
-                        env/pcb_layout_env.py 的 get_all_files() 会递归扫描此目录。
-- expert_transitions/   专家轨迹生成产物：
-                          * <board>_expert.json     量化后的 transition 缓存（训练注入用）
-                          * <board>_expert_raw.json  raw 轨迹缓存（含 shift / base / 变异类型 /
-                                                    拆分前完整 reward，供 analyze_expert.py 审查）
-- README.txt / .gitkeep 本说明与空目录占位文件。
+================================================================
+一、目录内容
+================================================================
+kicad-native-batch/       项目内的 16 块旧数据集（历史遗留，新数据集定稿后替换）
+model_cache/              16 板的 pkl 缓存（pcbnew 时代产物）。**纯文本解析的唯一真值源，勿删**
+kicad-native-batch-vision/ 旧的专家布局可视化图（历史遗留，生成脚本已不存在）
+bad_data/                 曾被剔除的 4 块板（历史遗留）
+dataset_M1_area.png       M1 PCB area 分布图
+dataset_M2_nets.png       M2 Number of Nets 分布图
+dataset_M3_pads.png       M3 Number of Pads 分布图
+dataset_M4_components.png M4 Number of Components 分布图
+dataset_M5_layers.png     M5 Number of Layers 分布图
+数据集构建说明.md          筛选规则（R1-R5）与构建指标（M1-M5）的定义
 
-## 当前状态（2026-08-24）
-- 唯一训练板：开关小板
-  （ran-pang-airlink-86231b34--开关小板-883285b3，FP=6, Net=3, grid 36×36）。
-- 自 2026-08-01 起统一使用真实 KiCad 数据，不再用 env/mock_pcb.py 合成数据。
-- 专家轨迹生成：python generate_expert_only.py --board 开关小板
-- 轨迹质量审查：python analyze_expert.py --board airlink
+
+================================================================
+二、在服务器上运行（无 KiCad 环境）
+================================================================
+所有分析脚本均为**纯文本 S-expression 解析**，不 import pcbnew、不读 KICAD_PATH。
+
+--- 2.1 需要拷贝的代码 ---
+dataset_utils/            6 个 .py，约 67 KB
+utils/kicad_board_scan.py 58 KB（extract_pad_stats.py 依赖它的解析器与固定件判定）
+
+依赖包：numpy、matplotlib（仅画图脚本需要）
+    pip install numpy matplotlib
+
+--- 2.2 运行时工作目录 ---
+所有脚本的默认路径都是**相对路径**，必须在**仓库根目录**执行，例如：
+    cd /path/to/PCB_RL
+    python dataset_utils/select_dataset.py
+
+--- 2.3 路径修改位置（服务器上必须改的地方） ---
+[必改] dataset_utils/extract_pad_stats.py  第 32 行
+       DEF_SRC = os.path.join("E:\\PCB_AI\\环境重构\\kicad-native-batch_extracted", "kicad-native-batch")
+       → 改成服务器上的数据集根目录，例如：
+       DEF_SRC = "/data/pcb_dataset"
+       （或运行时不用默认值，显式传 --src /data/pcb_dataset）
+
+[可选] dataset_utils/analyze_distribution.py  第 29、30 行
+       DEF_SCAN / DEF_OUT    默认 result/kicad_board_scan/... 与 result/kicad_board_scan
+       目录结构一致就不用改，否则用 --scan / --out 传参
+
+[可选] dataset_utils/select_dataset.py  第 48-51 行
+       DEF_SCAN / DEF_EXTRA / DEF_OUT / DEF_IMG
+       目录结构一致就不用改，否则用 --scan / --extra / --out / --img-dir 传参
+
+[可选] dataset_utils/plot_distributions.py  第 37-39 行
+       DEF_SCAN / DEF_EXTRA / DEF_OUT
+
+[注意] utils/kicad_board_scan.py  第 66 行
+       _DEFAULT_KICAD_PATH = r"E:\Kicad"
+       该常量**只在需要 pcbnew 的分支里用到**，纯文本路线不会触发，服务器上不用改
+
+--- 2.4 中文显示（Linux 服务器） ---
+matplotlib 默认找不到中文字体时，图里的中文会变成方块。
+要么装一个中文字体（如 fonts-noto-cjk），要么接受方块；数据统计不受影响。
+
+--- 2.5 执行顺序 ---
+# 步骤 0（全量前必跑）：冒烟测试，7 项自检通过才上全量
+python dataset_utils/smoke_scan_metrics.py --src <数据集根> --n 20
+# 若服务器上有数据提供方的 manifest.csv，加上它可做交叉对拍：
+#   --manifest <...>/manifest.csv
+
+# 步骤 1：一次扫描出全部字段（多进程 + 断点续跑，推荐）
+python dataset_utils/scan_metrics.py --src <数据集根> --out result/scan_metrics --workers 32
+# 中断后重跑同一条命令即可续扫；--no-resume 才是从头来
+
+# 步骤 2：按 R1-R5 筛选 + 统计 5 个指标 + 画图
+python dataset_utils/select_dataset.py --scan result/scan_metrics/scan_all.json --extra result/scan_metrics/scan_extra.json
+
+# 可选：分布分析与 7 条判据
+python dataset_utils/analyze_distribution.py --scan result/scan_metrics/scan_all.json --extra result/scan_metrics/scan_extra.json
+
+--- 2.5b 老串行路线（兼容保留，慢约 30 倍，一般不用） ---
+python -c "import sys;sys.path.insert(0,'.');from utils.kicad_board_scan import scan_dir;scan_dir('<数据集根>','result/kicad_board_scan')"
+python dataset_utils/extract_pad_stats.py --src <数据集根>
+
+--- 2.6 产物 ---
+result/scan_metrics/scan_all.json      逐板全量指标（唯一事实来源）
+result/scan_metrics/scan_extra.json    pad / 层数 / 单件最大 pad·net
+result/scan_metrics/scan_metrics.jsonl 断点续跑记录（逐板一行，可删）
+result/scan_metrics/scan_errors.jsonl  失败清单（正常应为空）
+result/dataset/selection.json          逐板 R1-R5 判定结果（含剔除原因）
+result/dataset/metrics_summary.md      5 个指标的上下界统计
+data/dataset_M*.png                    5 张分布图

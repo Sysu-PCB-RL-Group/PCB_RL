@@ -637,15 +637,20 @@ def _xy(node) -> Optional[Tuple[float, float]]:
     return (x, y)
 
 
-def analyze_pcb_text(pcb_path: str) -> Dict[str, Any]:
+def analyze_pcb_text(pcb_path: str, root=None) -> Dict[str, Any]:
     """纯文本解析单个 .kicad_pcb，产出与 analyze_pcb 完全一致的指标 dict。
 
     固定件判定与 kicad_utils 同口径（locked/机械关键词/0 网络）；
     net 统计与 pcbnew 版同口径（每 footprint 每 net 计 1，net_ge2 = 该 net
     被 ≥2 个 footprint 连接）。
+
+    Args:
+        root: 已解析好的 S-expression 树（可选）。给出时**跳过文件读取与解析**，
+              供大规模扫描时"一次解析、多处复用"（省掉一半解析开销）。
     """
-    with open(pcb_path, "r", encoding="utf-8", errors="replace") as fh:
-        root = _sexp_parse(fh.read())
+    if root is None:
+        with open(pcb_path, "r", encoding="utf-8", errors="replace") as fh:
+            root = _sexp_parse(fh.read())
     if not isinstance(root, list) or not root or root[0] != "kicad_pcb":
         raise RuntimeError("不是有效的 .kicad_pcb（根节点异常）")
 
