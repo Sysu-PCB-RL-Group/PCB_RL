@@ -262,8 +262,12 @@ def main(argv=None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    ap = argparse.ArgumentParser(description="大规模数据集扫描（纯文本 / 多进程 / 断点续跑）")
-    ap.add_argument("--src", required=True, help="数据集根目录（只读）")
+    ap = argparse.ArgumentParser(
+        description="大规模数据集扫描（纯文本 / 多进程 / 断点续跑）",
+        epilog="最简用法：python3 dataset_utils/scan_metrics.py <数据集根目录>")
+    ap.add_argument("src_pos", nargs="?", default="",
+                    help="数据集根目录（位置参数，最简写法）")
+    ap.add_argument("--src", default="", help="数据集根目录（与位置参数等价）")
     ap.add_argument("--out", default=os.path.join("result", "scan_metrics"),
                     help="输出目录（默认 result/scan_metrics）")
     ap.add_argument("--workers", type=int, default=0,
@@ -276,6 +280,9 @@ def main(argv=None) -> int:
     ap.add_argument("--write-every", type=int, default=200,
                     help="每 N 块落一次合并产物（中途断电也能拿到大部分结果）")
     args = ap.parse_args(argv)
+    args.src = args.src or args.src_pos or os.environ.get("PCB_DATASET_SRC", "")
+    if not args.src:
+        ap.error("未指定数据集根目录：给位置参数，或用 --src，或设环境变量 PCB_DATASET_SRC")
 
     t0 = time.time()
     files = find_pcb_files(args.src, skip_history=not args.keep_history,

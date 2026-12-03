@@ -376,16 +376,29 @@ def main(argv=None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    ap = argparse.ArgumentParser(description="scan_metrics 冒烟测试（全量前必跑）")
-    ap.add_argument("--src", required=True, help="数据集根目录")
+    ap = argparse.ArgumentParser(
+        description="scan_metrics 冒烟测试（全量前必跑）",
+        epilog="最简用法：python3 dataset_utils/smoke_scan_metrics.py <数据集根目录>")
+    ap.add_argument("src_pos", nargs="?", default="",
+                    help="数据集根目录（位置参数，最简写法）")
+    ap.add_argument("--src", default="", help="数据集根目录（与位置参数等价）")
     ap.add_argument("--n", type=int, default=20, help="抽样块数（默认 20）")
-    ap.add_argument("--manifest", default="", help="可选：manifest.csv 路径（用于对拍）")
+    ap.add_argument("--manifest", default="",
+                    help="manifest.csv 路径（默认为 <数据集根>/manifest.csv，存在就用）")
     ap.add_argument("--reference", default="",
                     help="可选：既有 scan_all.json（逐字段对拍，最高强度验证）")
     ap.add_argument("--reference-extra", default="",
                     help="可选：既有 scan_extra.json")
     ap.add_argument("--keep", action="store_true", help="保留临时目录（排查用）")
     args = ap.parse_args(argv)
+    args.src = args.src or args.src_pos or os.environ.get("PCB_DATASET_SRC", "")
+    if not args.src:
+        ap.error("未指定数据集根目录：给位置参数，或用 --src，或设环境变量 PCB_DATASET_SRC")
+    if not args.manifest:
+        cand = os.path.join(args.src, "manifest.csv")
+        if os.path.exists(cand):
+            args.manifest = cand
+            print(f"[smoke] 自动发现 manifest：{cand}", flush=True)
 
     files = sm.find_pcb_files(args.src)
     if not files:

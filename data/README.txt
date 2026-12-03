@@ -58,21 +58,20 @@ utils/kicad_board_scan.py 58 KB（extract_pad_stats.py 依赖它的解析器与�
 matplotlib 默认找不到中文字体时，图里的中文会变成方块。
 要么装一个中文字体（如 fonts-noto-cjk），要么接受方块；数据统计不受影响。
 
---- 2.5 执行顺序 ---
+--- 2.5 执行顺序（最简写法：只传一个路径） ---
 # 步骤 0（全量前必跑）：冒烟测试，7 项自检通过才上全量
-python dataset_utils/smoke_scan_metrics.py --src <数据集根> --n 20
-# 若服务器上有数据提供方的 manifest.csv，加上它可做交叉对拍：
-#   --manifest <...>/manifest.csv
+python3 dataset_utils/smoke_scan_metrics.py <数据集根>
+# 数据根下有 manifest.csv 时会自动发现并做交叉对拍
 
-# 步骤 1：一次扫描出全部字段（多进程 + 断点续跑，推荐）
-python dataset_utils/scan_metrics.py --src <数据集根> --out result/scan_metrics --workers 32
-# 中断后重跑同一条命令即可续扫；--no-resume 才是从头来
+# 步骤 1：全量扫描（多进程 + 断点续跑；默认输出 result/scan_metrics）
+python3 dataset_utils/scan_metrics.py <数据集根>
+# 中断后重跑同一条命令即可续扫；--no-resume 才是从头来；--workers N 可指定进程数
 
 # 步骤 2：按 R1-R5 筛选 + 统计 5 个指标 + 画图
-python dataset_utils/select_dataset.py --scan result/scan_metrics/scan_all.json --extra result/scan_metrics/scan_extra.json
+python3 dataset_utils/select_dataset.py --scan result/scan_metrics/scan_all.json --extra result/scan_metrics/scan_extra.json
 
 # 可选：分布分析与 7 条判据
-python dataset_utils/analyze_distribution.py --scan result/scan_metrics/scan_all.json --extra result/scan_metrics/scan_extra.json
+python3 dataset_utils/analyze_distribution.py --scan result/scan_metrics/scan_all.json
 
 --- 2.5b 老串行路线（兼容保留，慢约 30 倍，一般不用） ---
 python -c "import sys;sys.path.insert(0,'.');from utils.kicad_board_scan import scan_dir;scan_dir('<数据集根>','result/kicad_board_scan')"
