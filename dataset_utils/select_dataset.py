@@ -63,6 +63,17 @@ METRICS: List[Tuple[str, str, str, str, str]] = [
     ("layers", "M5", "Number of Layers", "铜层数", "层"),
 ]
 
+# ===================== R6-R8 可用性阈值（Owner 2026-12-04 拍定） =====================
+# R6 可动件数区间：下限剔「摆不出布局」的极小件，上限控 episode 步数
+MOVABLE_LO = 5
+MOVABLE_HI = 300
+# R7 板框外接矩形面积上限（mm²）：只用来挡坐标错乱的坏板（实测 p99 = 17808）
+AREA_MAX_MM2 = 40000.0
+# R8 铜层数区间：实测无内层元件，2-4 层对布局任务完全同构；6 层以上多为可疑导出
+LAYER_LO = 2
+LAYER_HI = 4
+
+
 # 分箱颗粒度：沿用 PCBBench 的固定箱宽（lo, 箱宽 w, 截断值 cap），超过 cap 的并入末档 ">cap"
 # 每张图统一约 10 档 + 1 个溢出档；nets / pads 的 cap 比 PCBBench 调高（他们的数据尾部比我们短）
 BIN_CFG: Dict[str, Tuple[float, float, float]] = {
@@ -108,9 +119,14 @@ def _fingerprint(r: Dict[str, Any]) -> str:
     return "|".join(str(p) for p in parts)
 
 
-def apply_rules(rows: List[Dict[str, Any]], rect_min: float) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """逐条应用 R1–R5，返回 (带判定结果的 rows, 每条规则剔除数)。"""
-    rej = {"R1": 0, "R2": 0, "R3": 0, "R4": 0, "R5": 0}
+def apply_rules(rows: List[Dict[str, Any]], rect_min: float,
+                movable_lo: int = MOVABLE_LO, movable_hi: int = MOVABLE_HI,
+                area_max: float = AREA_MAX_MM2,
+                layer_lo: int = LAYER_LO, layer_hi: int = LAYER_HI
+                ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """逐条应用 R1–R8，返回 (带判定结果的 rows, 每条规则剔除数)。"""
+    rej = {"R1": 0, "R2": 0, "R3": 0, "R4": 0, "R5": 0,
+           "R6": 0, "R7": 0, "R8": 0}
 
     # R2 前置：先排除 .history 历史备份目录（KiCad 自动生成，非独立设计）
     hist = [r for r in rows if ".history" in (r.get("rel") or "")]
@@ -139,6 +155,10 @@ def apply_rules(rows: List[Dict[str, Any]], rect_min: float) -> Tuple[List[Dict[
         ("R4", "板框近似矩形", lambda r: bool(r.get("has_edge_cuts"))
             and float(r.get("rect_ratio") or 0) >= rect_min),
         ("R5", "至少一个可摆放元件", lambda r: int(r.get("movable_cnt") or 0) >= 1),
+        ("R6", "可动件数区间", lambda r: movable_lo <= int(r.get("movable_cnt") or 0) <= movable_hi),
+        ("R7", "面积上限", lambda r: (float(r.get("bbox_w_mm") or 0)
+                                    * float(r.get("bbox_h_mm") or 0)) <= area_max),
+        ("R8", "铜层数区间", lambda r: layer_lo <= int(r.get("copper_layer_count") or 0) <= layer_hi),
     ]
     for rid, name, fn in checks:
         for r in rows:
@@ -285,6 +305,16 @@ def main(argv=None) -> int:
     ap.add_argument("--img-dir", default=DEF_IMG)
     ap.add_argument("--rect-min", type=float, default=0.75,
                     help="R4 的矩形度阈值（默认 0.75）")
+    ap.add_argument("--movable-lo", type=int, default=MOVABLE_LO,
+                    help=f"R6 可动件数下限（默认 {MOVABLE_LO}）")
+    ap.add_argument("--movable-hi", type=int, default=MOVABLE_HI,
+                    help=f"R6 可动件数上限（默认 {MOVABLE_HI}）")
+    ap.add_argument("--area-max", type=float, default=AREA_MAX_MM2,
+                    help=f"R7 板框外接矩形面积上限 mm²（默认 {AREA_MAX_MM2:.0f}）")
+    ap.add_argument("--layer-lo", type=int, default=LAYER_LO,
+                    help=f"R8 铜层数下限（默认 {LAYER_LO}）")
+    ap.add_argument("--layer-hi", type=int, default=LAYER_HI,
+                    help=f"R8 铜层数上限（默认 {LAYER_HI}）")
     args = ap.parse_args(argv)
 
     if not os.path.exists(args.scan):
@@ -296,10 +326,11 @@ def main(argv=None) -> int:
         print(f"[select] 未合并补充字段（{args.extra}），M3/M5 会缺失")
     total = len(rows)
 
-    rows, rej = apply_rules(rows, args.rect_min)
+    rows, rej = apply_rules(rows, args.rect_min, args.movable_lo, args.movable_hi,
+                            args.area_max, args.layer_lo, args.layer_hi)
     kept = [r for r in rows if r.get("verdict") == "keep"]
     print(f"[select] 全量 {total}｜入选 {len(kept)}｜剔除 {total - len(kept)}")
-    for k in ("R1", "R2", "R3", "R4", "R5"):
+    for k in ("R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"):
         print(f"        {k} 剔除 {rej[k]} 块")
 
     # ---- 落盘 selection.json ----
@@ -326,7 +357,9 @@ def main(argv=None) -> int:
              f"- 全量 **{total}** 块｜入选 **{len(kept)}** 块｜剔除 **{total - len(kept)}** 块",
              f"- R1 无任何 net 剔除 {rej['R1']}｜R2 重复剔除 {rej['R2']}｜"
              f"R3 无需布线剔除 {rej['R3']}｜R4 板框剔除 {rej['R4']}｜R5 无可用元件剔除 {rej['R5']}",
-             f"- R4 矩形度阈值：{args.rect_min}\n",
+             f"- R6 可动件数剔除 {rej['R6']}｜R7 面积剔除 {rej['R7']}｜R8 铜层数剔除 {rej['R8']}",
+             f"- 生效阈值：矩形度 ≥{args.rect_min}｜可动件 {args.movable_lo}–{args.movable_hi}｜"
+             f"面积 ≤{args.area_max:.0f} mm²｜铜层 {args.layer_lo}–{args.layer_hi}\n",
              "## 五指标与上下界\n"]
     head = "| # | 指标 | min（下界） | p5 | p50 | p95 | max（上界） | 均值 |"
     lines.append(head)

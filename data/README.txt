@@ -3,16 +3,24 @@
 ================================================================
 一、目录内容
 ================================================================
-kicad-native-batch/       项目内的 16 块旧数据集（历史遗留，新数据集定稿后替换）
-model_cache/              16 板的 pkl 缓存（pcbnew 时代产物）。**纯文本解析的唯一真值源，勿删**
-kicad-native-batch-vision/ 旧的专家布局可视化图（历史遗留，生成脚本已不存在）
-bad_data/                 曾被剔除的 4 块板（历史遗留）
-dataset_M1_area.png       M1 PCB area 分布图
-dataset_M2_nets.png       M2 Number of Nets 分布图
-dataset_M3_pads.png       M3 Number of Pads 分布图
-dataset_M4_components.png M4 Number of Components 分布图
-dataset_M5_layers.png     M5 Number of Layers 分布图
-数据集构建说明.md          筛选规则（R1-R5）与构建指标（M1-M5）的定义
+dataset_overall/          整体数据集（24193 块）的 5 张指标分布图
+    dataset_M1_area.png        M1 PCB area
+    dataset_M2_nets.png        M2 Number of Nets
+    dataset_M3_pads.png        M3 Number of Pads
+    dataset_M4_components.png  M4 Number of Components
+    dataset_M5_layers.png      M5 Number of Layers
+
+dataset_split/            划分后 10 组（test/val/b0-b7）对比图，每张 png 内含 10 个子图
+    split_M1_area.png / split_M2_nets.png / split_M3_pads.png
+    split_M4_comp.png / split_M5_layers.png
+
+old_data/                 **归档的旧数据**（2026-12 之前用的 20 板子集，不再参与训练）
+    kicad-native-batch/         16 块板的 .kicad_pcb（旧数据集）
+    kicad-native-batch-vision/  20 张专家布局可视化图（生成脚本已删除）
+    model_cache/                16 板 pkl 缓存（pcbnew 时代产物，纯文本解析的验证真值源）
+
+数据集构建说明.md          筛选规则 R1-R8、构建指标 M1-M5、格子法划分、train/val/test 划分
+README.txt                本说明
 
 
 ================================================================

@@ -460,7 +460,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="全量数据集分布分析 + benchmark 合格性判定")
     ap.add_argument("--scan", default=DEF_SCAN, help=f"scan_all.json 路径（默认 {DEF_SCAN}）")
     ap.add_argument("--out", default=DEF_OUT, help=f"输出目录（默认 {DEF_OUT}）")
-    ap.add_argument("--cache-index", default=os.path.join("data", "model_cache", "index.json"),
+    ap.add_argument("--cache-index", default=os.path.join("data", "old_data", "model_cache", "index.json"),
                     help="现有板清单（用于对照，不存在则跳过该节）")
     ap.add_argument("--extra", default=os.path.join("result", "kicad_board_scan", "scan_extra.json"),
                     help="extract_pad_stats.py 产出的补充字段 json（按 rel 合并；不存在则跳过）")

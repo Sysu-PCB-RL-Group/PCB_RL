@@ -56,3 +56,6 @@ history/
 
 # 远程开发辅助脚本（本机专用工具，不入库）
 remote_development/
+
+# 归档的旧数据（2026-12 起不再纳入版本控制）
+data/old_data/

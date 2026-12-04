@@ -42,7 +42,9 @@ from utils.kicad_utils import pcb_model as pm            # noqa: E402
 from utils.kicad_board_scan import analyze_pcb_text      # noqa: E402  纯文本（模块顶层不 import pcbnew）
 from dataset_utils.extract_pad_stats import extract_one  # noqa: E402  纯文本
 
-DEF_DATA = os.path.join("data", "kicad-native-batch")
+DEF_DATA = os.path.join("data", "old_data", "kicad-native-batch")
+# 旧 pkl 缓存已归档到 old_data（模型缓存代码的默认路径仍是 data/model_cache，这里显式指定）
+DEF_CACHE = os.path.join("data", "old_data", "model_cache")
 BBOX_TOL = 1e-3   # mm
 
 # (显示名, 文本侧键, pkl 侧键, 是否整数精确比)
@@ -105,9 +107,9 @@ def judge(a: Any, b: Any, exact: bool) -> bool:
     return abs(float(a) - float(b)) <= BBOX_TOL
 
 
-def pick_boards(data_dir: str, n: int) -> List[str]:
+def pick_boards(data_dir: str, n: int, cache_root: str = "") -> List[str]:
     """挑有 pkl 缓存的板；按源文件大小升序（小的先跑，冒烟更快）。"""
-    idx_path = os.path.join(mc.cache_dir(None), "index.json")
+    idx_path = os.path.join(cache_root or mc.cache_dir(None), "index.json")
     if not os.path.isfile(idx_path):
         raise SystemExit(f"没有缓存索引：{idx_path}（本测试依赖 pkl 真值）")
     with open(idx_path, "r", encoding="utf-8") as fh:
@@ -135,6 +137,8 @@ def main(argv=None) -> int:
     ap.add_argument("--n", type=int, default=10, help="抽几块板（默认 10）")
     ap.add_argument("--allow-stale", action="store_true", default=True,
                     help="pkl 的 SHA1 与源不一致时只警告（默认开）")
+    ap.add_argument("--cache-root", default=DEF_CACHE,
+                    help=f"pkl 缓存目录（默认 {DEF_CACHE}，旧缓存已归档到 old_data）")
     args = ap.parse_args(argv)
 
     print(f"[smoke] 环境检查：KICAD_PATH 已清空（原值={_KICAD_ENV_WAS!r}）")
@@ -142,7 +146,7 @@ def main(argv=None) -> int:
           f"⇒ {'纯文本路线（无 KiCad）' if not pm.KICAD_AVAILABLE else '⚠️ 仍加载了 KiCad'}"
           f"{'' if not pm.KICAD_AVAILABLE else '（测试前提不成立）'}")
 
-    boards = pick_boards(args.data, args.n)
+    boards = pick_boards(args.data, args.n, args.cache_root)
     if not boards:
         print("[smoke] 没有同时具备 源板 + pkl 缓存的板")
         return 2
@@ -156,8 +160,8 @@ def main(argv=None) -> int:
         t1 = time.time()
         try:
             tt = text_side(path)
-            model = mc.load_model(b, source_path=path, allow_build=False,
-                                  allow_stale=args.allow_stale)
+            model = mc.load_model(b, source_path=path, root=args.cache_root or None,
+                                  allow_build=False, allow_stale=args.allow_stale)
             pp = pkl_side(model)
         except Exception as exc:
             rows.append({"board": b, "error": f"{type(exc).__name__}: {exc}"})
