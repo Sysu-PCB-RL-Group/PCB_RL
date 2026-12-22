@@ -31,19 +31,56 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Dict, List, Mapping, Optional, Set, Tuple
 
-KICAD_PATH = os.environ.get("KICAD_PATH", "")
+KICAD_PATH = os.environ.get("KICAD_PATH", "").strip()
 KICAD_AVAILABLE = False
+KICAD_VERSION = ""
 
-if KICAD_PATH:
+
+def _linux_pcbnew_search_paths(root: str) -> List[str]:
+    """Linux/用户态 KiCad 的 pcbnew Python 包候选目录（不要求 root）。"""
+    if not root:
+        return []
+    base = os.path.abspath(os.path.expanduser(root))
+    candidates = [
+        base,
+        os.path.join(base, "bin"),
+        os.path.join(base, "lib", "python3", "dist-packages"),
+        os.path.join(base, "lib", "python3", "site-packages"),
+        os.path.join(base, "usr", "lib", "python3", "dist-packages"),
+        os.path.join(base, "usr", "lib", "python3", "site-packages"),
+    ]
+    return [p for p in candidates if os.path.isdir(p)]
+
+
+if os.name == "nt":
+    if KICAD_PATH:
+        try:
+            os.add_dll_directory(os.path.join(KICAD_PATH, "bin"))
+            sys.path.insert(0, os.path.join(KICAD_PATH, "bin", "Lib", "site-packages"))
+            sys.path.insert(0, os.path.join(KICAD_PATH, "bin"))
+            import pcbnew  # noqa: F401
+
+            KICAD_AVAILABLE = True
+        except (OSError, ImportError) as e:  # pragma: no cover
+            print(f"[WARN] pcb_model: KiCad 加载失败 ({KICAD_PATH}): {e}")
+else:
+    # Linux：优先用户态解包目录；没有 KICAD_PATH 时仍尝试系统 Python 的 pcbnew。
+    for _p in reversed(_linux_pcbnew_search_paths(KICAD_PATH)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
     try:
-        os.add_dll_directory(os.path.join(KICAD_PATH, "bin"))
-        sys.path.insert(0, os.path.join(KICAD_PATH, "bin", "Lib", "site-packages"))
-        sys.path.insert(0, os.path.join(KICAD_PATH, "bin"))
         import pcbnew  # noqa: F401
 
         KICAD_AVAILABLE = True
     except (OSError, ImportError) as e:  # pragma: no cover
-        print(f"[WARN] pcb_model: KiCad 加载失败 ({KICAD_PATH}): {e}")
+        if KICAD_PATH:
+            print(f"[WARN] pcb_model: Linux KiCad 加载失败 ({KICAD_PATH}): {e}")
+
+if KICAD_AVAILABLE:
+    try:
+        KICAD_VERSION = str(pcbnew.GetBuildVersion())
+    except Exception:  # pragma: no cover
+        KICAD_VERSION = ""
 
 # 抑制 KiCad 的"字体缺失"模态弹窗（例：Font 'Rockwell' not found; substituting 'DejaVu Sans Book'）。
 # 必须在任何 LoadBoard / 字体度量之前设置，否则会弹出对话框卡住进程（无人值守训练/脚本会挂死）。

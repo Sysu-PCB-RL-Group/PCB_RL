@@ -1,0 +1,292 @@
+# -*- coding: utf-8 -*-
+"""下游动态样本（expert-consistent 二分类）纯函数 / 采样器的单测（不依赖 KiCad）。"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+import numpy as np
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+for _p in (ROOT, SCRIPTS):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import train_downstream as td  # noqa: E402
+
+
+# ===================== 合成板（raw x schema 最小合法样例） =====================
+
+
+def _make_board_npz(path, name, n=4, neg_shift_first=0.0):
+    L, H = 100.0, 50.0
+    bbox = [0.0, 0.0, L, H]
+    poses = [(10.0 + 20.0 * i, 10.0) for i in range(n)]
+    ns = np.zeros((n, 9), dtype=np.float32)
+    for i, (x, y) in enumerate(poses):
+        ns[i, 0] = 1.0
+        ns[i, 1] = x / L
+        ns[i, 2] = y / H
+        ns[i, 3] = 1.0  # rot=0
+        ns[i, 7] = 1.0  # layer=0
+    xs = [p[0] for p in poses]
+    net_arr = np.asarray([[float(n), (max(xs) - min(xs)) / L, 0.0]], dtype=np.float32)
+    arrays = {
+        "board": np.asarray([L, H], dtype=np.float32),
+        "node_type_id": np.zeros((n,), dtype=np.int16),
+        "node_w_norm": np.full((n,), 0.02, dtype=np.float32),
+        "node_h_norm": np.full((n,), 0.04, dtype=np.float32),
+        "node_is_movable": np.ones((n,), dtype=np.bool_),
+        "node_state": ns,
+        "component_pad_ptr": np.arange(n + 1, dtype=np.int32),
+        "component_pad_ids": np.arange(n, dtype=np.int32),
+        "pad_com_id": np.arange(n, dtype=np.int32),
+        "pad_net_id": np.zeros((n,), dtype=np.int32),
+        "pad_x": np.zeros((n,), dtype=np.float32),
+        "pad_y": np.zeros((n,), dtype=np.float32),
+        "pad_w": np.full((n,), 2.0, dtype=np.float32),
+        "pad_h": np.full((n,), 2.0, dtype=np.float32),
+        "pad_layer_relation": np.zeros((n,), dtype=np.int8),
+        "net_array": net_arr,
+        "G_net_ptr": np.asarray([0, n], dtype=np.int32),
+        "G_component_ids": np.arange(n, dtype=np.int32),
+        "spatial_fine": np.zeros((3, 200, 200), dtype=np.float16),
+        "spatial_coarse": np.zeros((1, 20, 20), dtype=np.float16),
+        "meta": np.asarray(json.dumps({
+            "board": name, "n_components": n, "n_pads": n, "n_signal_nets": 1,
+            "board_bbox": bbox, "density_max": 1.0}, ensure_ascii=False)),
+    }
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    np.savez_compressed(path, **arrays)
+    nx = np.asarray([x / L for x, _ in poses], dtype=np.float32)
+    ny = np.asarray([y / H for _, y in poses], dtype=np.float32)
+    nx[0] = nx[0] + neg_shift_first
+    return nx, ny, np.zeros((n,), dtype=np.int8)
+
+
+def _make_traj_dir(tmp_path, board_xy):
+    x_dir = tmp_path / "x"
+    traj_dir = tmp_path / "traj"
+    os.makedirs(traj_dir, exist_ok=True)
+    names = sorted(board_xy.keys())
+    orders = []
+    negx, negy, negrot = [], [], []
+    boards_meta = []
+    for name in names:
+        nx, ny, nrot = board_xy[name]
+        n = len(nx)
+        _make_board_npz(str(x_dir / "boards" / f"{name}.npz"), name, n=n,
+                        neg_shift_first=0.0)
+        # 用传入的 neg 位姿覆盖 dqn_actions
+        orders.append(np.arange(n, dtype=np.int32))
+        negx.append(nx.astype(np.float32))
+        negy.append(ny.astype(np.float32))
+        negrot.append(nrot.astype(np.int8))
+        boards_meta.append({"board": name, "n": n, "source": "synthetic",
+                            "dqn_len": 0, "stop_reason": "synthetic",
+                            "step_counts": {"dqn": 0, "random_legal": n, "random_relaxed": 0},
+                            "error": None, "group": "train"})
+    ptr = [0]
+    comp = []
+    for o in orders:
+        comp.append(o)
+        ptr.append(ptr[-1] + len(o))
+    np.savez_compressed(traj_dir / "expert_orders.npz",
+                        ptr=np.asarray(ptr, dtype=np.int64),
+                        comp=np.concatenate(comp).astype(np.int32))
+    np.savez_compressed(traj_dir / "dqn_actions.npz",
+                        ptr=np.asarray(ptr, dtype=np.int64),
+                        comp=np.concatenate(comp).astype(np.int32),
+                        x=np.concatenate(negx).astype(np.float32),
+                        y=np.concatenate(negy).astype(np.float32),
+                        rot=np.concatenate(negrot).astype(np.int8),
+                        step_source=np.zeros((ptr[-1],), dtype=np.uint8))
+    with open(traj_dir / "index.json", "w", encoding="utf-8") as fh:
+        json.dump({"board_order": names, "boards": boards_meta}, fh, ensure_ascii=False)
+    return str(x_dir), str(traj_dir)
+
+
+# ===================== 指标 / 栅格 =====================
+
+
+def test_roc_auc_ap_known():
+    y = np.asarray([1, 1, 0, 0])
+    assert td.roc_auc_ap(y, np.asarray([0.9, 0.8, 0.2, 0.1])) == (1.0, 1.0)
+    auc, _ = td.roc_auc_ap(y, np.asarray([0.1, 0.2, 0.8, 0.9]))
+    assert auc == 0.0
+    a, p = td.roc_auc_ap(np.asarray([1, 0, 0]), np.asarray([0.2, 0.2, 0.1]))
+    assert np.isfinite(a) and p == pytest.approx(1.0)
+
+
+def test_raster_and_gauss_shapes():
+    bbox = (0.0, 0.0, 100.0, 50.0)
+    img = td._raster_boxes(np.asarray([10.0]), np.asarray([10.0]),
+                           np.asarray([20.0]), np.asarray([20.0]), bbox)
+    assert img.shape == (200, 200)
+    # 10%×20% 的矩形：cell 数 ≈ 20×40
+    assert 700 <= int(img.sum()) <= 900
+    cnt = td._raster_boxes_count(np.asarray([10.0, 10.0]), np.asarray([10.0, 10.0]),
+                                 np.asarray([20.0, 20.0]), np.asarray([20.0, 20.0]), bbox)
+    assert cnt.max() == 2.0
+    g = td._gauss_fast(np.asarray([50.0]), np.asarray([25.0]), bbox)
+    assert g.shape == (200, 200) and g.max() > 0 and np.isfinite(g).all()
+
+
+# ===================== 状态重建 / 标签 =====================
+
+
+def test_rebuild_full_matches_expert_and_labels(tmp_path):
+    x_dir, _ = _make_traj_dir(tmp_path, {"b0": (
+        np.asarray([0.1, 0.3, 0.5, 0.7], dtype=np.float32),
+        np.full((4,), 0.2, dtype=np.float32), np.zeros((4,), dtype=np.int8))})
+    bd = td.BoardData(os.path.join(x_dir, "boards", "b0.npz"), "b0")
+    ws = object.__new__(td.WorkerState)   # 只用纯几何方法，不触发轨迹/模型加载
+    order = np.arange(bd.N)
+    st = ws.rebuild(bd, order, bd.expert_xy[order, 0], bd.expert_xy[order, 1],
+                    bd.expert_rot[order])
+    # 全部已放 + 专家位姿：与原始 expert 字段一致（round 到 float32）
+    assert np.allclose(st["node_state"], bd.expert_ns, atol=1e-6)
+    assert np.allclose(st["net_array"], bd.expert_net, atol=1e-5)
+    assert st["spatial_fine"].shape == (3, 200, 200)
+    assert st["spatial_coarse"].shape == (1, 20, 20)
+    # 只放 1 件：is_placed 计数、net n_placed_pads 正确
+    st1 = ws.rebuild(bd, order[:1], bd.expert_xy[:1, 0], bd.expert_xy[:1, 1],
+                     bd.expert_rot[:1])
+    assert int(st1["node_state"][:, 0].sum()) == 1
+    assert st1["net_array"][0, 0] == 1.0
+    assert st1["net_array"][0, 1] == 0.0 and st1["net_array"][0, 2] == 0.0
+
+    nx = np.asarray([0.1, 0.3, 0.5, 0.7], dtype=np.float32)
+    ny = np.full((4,), 0.2, dtype=np.float32)
+    nr = np.zeros((4,), dtype=np.int64)
+    assert td._neg_consistent(bd, order[:2], nx[:2], ny[:2], nr[:2])
+    nx2 = nx.copy()
+    nx2[1] += 0.05
+    assert not td._neg_consistent(bd, order[:2], nx2[:2], ny[:2], nr[:2])
+    assert td._neg_consistent(bd, order[:1], nx2[:1], ny[:2], nr[:1])
+
+
+def test_padded_stack_masks():
+    s1 = {
+        "node_in": np.ones((2, 5), np.float32), "node_mask": np.ones((2,), bool),
+        "node_placed": np.asarray([True, False]), "pad_in": np.ones((3, 10), np.float32),
+        "pad_mask": np.ones((3,), bool), "pad_placed": np.asarray([True, False, False]),
+        "net_in": np.ones((1, 9), np.float32), "net_mask": np.ones((1,), bool),
+        "net_active": np.asarray([True]), "spatial_fine": np.zeros((3, 200, 200), np.float32),
+        "spatial_coarse": np.zeros((1, 20, 20), np.float32), "board": np.ones((4,), np.float32),
+        "progress": np.asarray([0.5], np.float32), "y": 1,
+        "meta": {"board": "a", "k": 1, "y": 1, "progress": 0.5, "source": "expert",
+                 "hash": 1, "idx": -1},
+    }
+    s2 = dict(s1)
+    s2["node_in"] = np.ones((4, 5), np.float32)
+    s2["node_mask"] = np.ones((4,), bool)
+    s2["node_placed"] = np.asarray([True, True, False, False])
+    s2["pad_in"] = np.ones((5, 10), np.float32)
+    s2["pad_mask"] = np.ones((5,), bool)
+    s2["pad_placed"] = np.asarray([True, True, False, False, False])
+    s2["net_in"] = np.ones((2, 9), np.float32)
+    s2["net_mask"] = np.ones((2,), bool)
+    s2["net_active"] = np.asarray([True, False])
+    s2["y"] = 0
+    b = td._padded_stack([s1, s2])
+    assert b["node_in"].shape == (2, 4, 5)
+    assert b["node_mask"][0, 2:].sum() == 0
+    assert b["pad_in"].shape == (2, 5, 10)
+    assert b["net_in"].shape == (2, 2, 9)
+    assert b["spatial_fine"].shape == (2, 3, 200, 200)
+    assert b["node_placed"][0].sum() == 1 and b["node_placed"][1].sum() == 2
+    assert float(b["progress"][0, 0]) == 0.5
+    assert b["y"].tolist() == [1.0, 0.0]
+
+
+# ===================== 固定 manifest / 动态采样 =====================
+
+
+def test_eval_manifest_ambiguous_excluded(tmp_path):
+    # board A：负轨迹第 0 件与专家完全一致 ⇒ k=1 的负样本是 expert-consistent，应被排除
+    n = 4
+    ex_x = np.asarray([0.1, 0.3, 0.5, 0.7], np.float32)
+    ex_y = np.full((n,), 0.2, np.float32)
+    nx_a = ex_x.copy()
+    nx_a[1:] += 0.1
+    ny_a = ex_y.copy()
+    # board B：负轨迹全部偏离 ⇒ 无歧义
+    nx_b = ex_x + 0.1
+    ny_b = ex_y.copy()
+    x_dir, traj_dir = _make_traj_dir(tmp_path, {
+        "a": (nx_a, ny_a, np.zeros((n,), np.int8)),
+        "b": (nx_b, ny_b, np.zeros((n,), np.int8)),
+    })
+    # 直接用 _make_traj_dir 生成的 x（其负位姿由入参决定）
+    # 注意 _make_board_npz 的 expert 位姿固定为 (0.1,0.3,0.5,0.7)
+    cfg = {"x_dir": x_dir, "traj_dir": traj_dir, "sampling": "paired_prefix",
+           "eval_seed": 7, "eval_per_side": 4}
+    entries, amb = td.build_eval_manifest(["a", "b"], cfg)
+    assert {a["board"] for a in amb if a["board"] == "a"} and not any(
+        a["board"] == "b" for a in amb)
+    for b in ("a", "b"):
+        es = [e for e in entries if e["board"] == b]
+        ys = [e["y"] for e in es]
+        assert ys.count(1) == ys.count(0) >= 1
+        # 正负同 k
+        k_pos = sorted(e["k"] for e in es if e["y"] == 1)
+        k_neg = sorted(e["k"] for e in es if e["y"] == 0)
+        assert k_pos == k_neg
+        assert all(1 <= k <= n for k in k_pos)
+        if b == "a":
+            assert 1 not in k_pos          # k=1 被排除（歧义）
+        else:
+            assert len(k_pos) == 4 and set(k_pos) == {1, 2, 3, 4}
+
+
+def test_train_batches_paired_balanced(tmp_path):
+    n = 4
+    ex_x = np.asarray([0.1, 0.3, 0.5, 0.7], np.float32)
+    ex_y = np.full((n,), 0.2, np.float32)
+    nx = ex_x.copy()
+    nx[1:] += 0.1
+    x_dir, traj_dir = _make_traj_dir(tmp_path, {"a": (nx, ex_y, np.zeros((n,), np.int8))})
+    cfg = {"x_dir": x_dir, "traj_dir": traj_dir, "graph_branch": "none",
+           "graph_ckpt": None, "graph_dim": 0, "sampling": "paired_prefix",
+           "seed": 123, "eval_seed": 7, "workers": 0}
+    td._WS = None
+    td._WS_KEY = None
+    ds = td.TrainBatches(["a"], cfg, epoch=1, boards_per_batch=8)
+    batches = list(ds)
+    metas = [m for b in batches for m in b["_meta"]]
+    assert len(metas) == 2
+    assert metas[0]["y"] == 1 and metas[1]["y"] == 0
+    assert metas[0]["k"] == metas[1]["k"] >= 1
+    assert metas[0]["progress"] == metas[1]["progress"]
+    assert metas[0]["hash"] != metas[1]["hash"]
+    assert "k=0" not in str(metas)
+
+
+def test_graph_branches_forward_shapes(tmp_path):
+    # 仅验证无 G 分支时 node_dim=57；forward 能跑通（用合成板）
+    n = 4
+    ex_x = np.asarray([0.1, 0.3, 0.5, 0.7], np.float32)
+    ex_y = np.full((n,), 0.2, np.float32)
+    nx = ex_x + 0.1
+    x_dir, traj_dir = _make_traj_dir(tmp_path, {"a": (nx, ex_y, np.zeros((n,), np.int8))})
+    cfg = {"x_dir": x_dir, "traj_dir": traj_dir, "graph_branch": "none",
+           "graph_ckpt": None, "graph_dim": 0, "sampling": "paired_prefix",
+           "seed": 123, "eval_seed": 7, "workers": 0}
+    td._WS = None
+    td._WS_KEY = None
+    ws = td._ensure_worker(cfg)
+    bd = ws.load_board("a")
+    order = ws.order("a")
+    s_pos = ws.build_features(bd, order[:2], bd.expert_xy[:2, 0], bd.expert_xy[:2, 1],
+                              bd.expert_rot[:2], 1, "expert")
+    s_neg = ws.build_features(bd, order[:2], nx[:2], bd.expert_xy[:2, 1],
+                              np.zeros((2,), np.int64), 0, "negative")
+    assert s_pos["node_in"].shape == (n, 48 + 9)
+    b = td._padded_stack([s_pos, s_neg])
+    model = td.DownstreamModel(node_dim=48 + 9)
+    out = model(b)
+    assert out.shape == (2,)

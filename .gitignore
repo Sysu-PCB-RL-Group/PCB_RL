@@ -25,6 +25,7 @@ output*/
 
 # Training checkpoints & output
 result*/
+runs/
 *.pt
 
 # Test artifacts
