@@ -8,6 +8,7 @@ import sys
 
 import numpy as np
 import pytest
+import torch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
@@ -264,6 +265,53 @@ def test_train_batches_paired_balanced(tmp_path):
     assert metas[0]["progress"] == metas[1]["progress"]
     assert metas[0]["hash"] != metas[1]["hash"]
     assert "k=0" not in str(metas)
+
+
+def _raw_sample(n, m, k, y):
+    return {
+        "raw_board": np.asarray([100.0, 50.0], dtype=np.float32),
+        "raw_node_type": np.zeros((n,), dtype=np.float32),
+        "raw_node_w": np.full((n,), 0.02, dtype=np.float32),
+        "raw_node_h": np.full((n,), 0.04, dtype=np.float32),
+        "raw_node_movable": np.ones((n,), dtype=np.float32),
+        "raw_node_state": np.zeros((n, 9), dtype=np.float32),
+        "raw_comp_ptr": np.arange(n + 1, dtype=np.float32),
+        "raw_comp_ids": np.arange(m, dtype=np.float32),
+        "raw_pad_com": np.zeros((m,), dtype=np.float32),
+        "raw_pad_net": np.zeros((m,), dtype=np.float32),
+        "raw_pad_x": np.zeros((m,), dtype=np.float32),
+        "raw_pad_y": np.zeros((m,), dtype=np.float32),
+        "raw_pad_w": np.ones((m,), dtype=np.float32),
+        "raw_pad_h": np.ones((m,), dtype=np.float32),
+        "raw_pad_lr": np.zeros((m,), dtype=np.float32),
+        "raw_net_array": np.zeros((k, 3), dtype=np.float32),
+        "raw_G": np.zeros((n, k), dtype=np.float32),
+        "raw_spatial_fine": np.zeros((3, td.GRID, td.GRID), dtype=np.float32),
+        "raw_spatial_coarse": np.zeros((1, td.COARSE, td.COARSE), dtype=np.float32),
+        "y": int(y), "state_hash": int(n), "meta": {"board": f"b{n}", "k": n, "y": int(y),
+                                                    "progress": 0.5, "source": "expert",
+                                                    "hash": n, "idx": 0},
+    }
+
+
+def test_raw_x_backbone_stack_and_linear():
+    s1 = _raw_sample(3, 3, 2, 1)
+    s2 = _raw_sample(1, 1, 0, 0)
+    samples = [s1, s2]
+    cfg = {"backbone": "raw_x"}
+    b = td._stack_samples(samples, cfg)
+    assert b["raw_node_mask"][0].sum() == 3 and b["raw_node_mask"][1].sum() == 1
+    assert b["raw_pad_mask"][0].sum() == 3 and b["raw_pad_mask"][1].sum() == 1
+    assert b["raw_G"].shape == (2, 3, 2)
+    model = td.RawXLinear(n_slots=4, m_slots=4, k_slots=2)
+    out = model(b)
+    assert out.shape == (2,) and torch.isfinite(out).all()
+    # pad 槽位不应影响输出：把第二个样本 pad 区的垃圾值填上，输出不变
+    b2 = td._stack_samples([_raw_sample(3, 3, 2, 1), _raw_sample(1, 1, 0, 0)], cfg)
+    b2["raw_pad_com"][1, 1] = 999.0
+    b2["raw_node_type"][1, 1] = 999.0
+    out2 = model(b2)
+    assert torch.allclose(out, out2, atol=1e-4)
 
 
 def test_graph_branches_forward_shapes(tmp_path):

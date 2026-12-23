@@ -210,6 +210,8 @@ class BoardData:
         self.pad_w = np.asarray(r["pad_w"], dtype=np.float64)
         self.pad_h = np.asarray(r["pad_h"], dtype=np.float64)
         self.pad_lr = np.asarray(r["pad_layer_relation"], dtype=np.int64)
+        self.comp_ids = np.asarray(r["component_pad_ids"], dtype=np.int64)
+        self.board_raw = np.asarray([self.L, self.H], dtype=np.float32)
         self.expert_net = np.asarray(r["net_array"], dtype=np.float32)
         # G 稠密
         g_ptr = np.asarray(r["G_net_ptr"], dtype=np.int64)
@@ -271,6 +273,7 @@ class WorkerState:
         self.traj_dir = cfg["traj_dir"]
         self.branch = cfg["graph_branch"]
         self.g_dim = int(cfg["graph_dim"])
+        self.backbone = cfg.get("backbone", "multi")
         self.ambiguous_skipped = 0
         # 轨迹
         with open(os.path.join(self.traj_dir, "index.json"), encoding="utf-8") as fh:
@@ -500,6 +503,44 @@ class WorkerState:
         st = self.rebuild(bd, placed_idx, pose_x, pose_y, pose_rot)
         ns = st["node_state"]
         net_arr = st["net_array"]
+        k = int(len(placed_idx))
+        progress_val = k / max(bd.N, 1)
+        h = hashlib.blake2b(digest_size=8)
+        h.update(bd.name.encode("utf-8"))
+        h.update(ns.tobytes())
+        h.update(net_arr.tobytes())
+        state_hash = int.from_bytes(h.digest(), "little")
+        meta = {"board": bd.name, "k": k, "y": int(y), "progress": float(progress_val),
+                "source": source, "hash": int(state_hash), "idx": int(idx)}
+        if self.backbone == "raw_x":
+            # 直接使用原始 x 字段（槽位形式），不做人工 pooling/CNN/图编码
+            if bd.N > int(self.cfg["raw_n_slots"]) or bd.M > int(self.cfg["raw_m_slots"]) \
+                    or bd.K > int(self.cfg["raw_k_slots"]):
+                raise ValueError(
+                    f"{bd.name}: raw slots 不足 N={bd.N}/{self.cfg['raw_n_slots']} "
+                    f"M={bd.M}/{self.cfg['raw_m_slots']} K={bd.K}/{self.cfg['raw_k_slots']}")
+            return {
+                "raw_board": bd.board_raw,
+                "raw_node_type": bd.node_type.astype(np.float32),
+                "raw_node_w": bd.node_w.astype(np.float32),
+                "raw_node_h": bd.node_h.astype(np.float32),
+                "raw_node_movable": bd.node_movable.astype(np.float32),
+                "raw_node_state": ns,
+                "raw_comp_ptr": bd.comp_ptr.astype(np.float32),
+                "raw_comp_ids": bd.comp_ids.astype(np.float32),
+                "raw_pad_com": bd.pad_com.astype(np.float32),
+                "raw_pad_net": bd.pad_net.astype(np.float32),
+                "raw_pad_x": bd.pad_x.astype(np.float32),
+                "raw_pad_y": bd.pad_y.astype(np.float32),
+                "raw_pad_w": bd.pad_w.astype(np.float32),
+                "raw_pad_h": bd.pad_h.astype(np.float32),
+                "raw_pad_lr": bd.pad_lr.astype(np.float32),
+                "raw_net_array": net_arr,
+                "raw_G": bd.G.astype(np.float32),
+                "raw_spatial_fine": st["spatial_fine"],
+                "raw_spatial_coarse": st["spatial_coarse"],
+                "y": int(y), "state_hash": int(state_hash), "meta": meta,
+            }
         gemb = self._graph_embed(bd, ns, net_arr, None)
         if gemb is not None:
             node_in = np.concatenate([bd.node_static48, ns, gemb], axis=1).astype(np.float32)
@@ -520,13 +561,7 @@ class WorkerState:
             net_in = np.concatenate([net_dyn, bd.net_static4], axis=1).astype(np.float32)
         else:
             net_in = np.zeros((0, 9), dtype=np.float32)
-        k = int(len(placed_idx))
-        progress = np.asarray([k / max(bd.N, 1)], dtype=np.float32)
-        h = hashlib.blake2b(digest_size=8)
-        h.update(bd.name.encode("utf-8"))
-        h.update(ns.tobytes())
-        h.update(net_arr.tobytes())
-        state_hash = int.from_bytes(h.digest(), "little")
+        progress = np.asarray([progress_val], dtype=np.float32)
         return {
             "node_in": node_in,
             "node_mask": np.ones((bd.N,), dtype=np.bool_),
@@ -543,16 +578,15 @@ class WorkerState:
             "progress": progress,
             "y": int(y),
             "state_hash": int(state_hash),
-            "meta": {"board": bd.name, "k": k, "y": int(y),
-                     "progress": float(progress[0]), "source": source,
-                     "hash": int(state_hash), "idx": int(idx)},
+            "meta": meta,
         }
 
 
 def _ensure_worker(cfg: Dict[str, Any]) -> WorkerState:
     global _WS, _WS_KEY
     key = (cfg["x_dir"], cfg["traj_dir"], cfg["graph_branch"], cfg.get("graph_ckpt"),
-           cfg["graph_dim"])
+           cfg["graph_dim"], cfg.get("backbone", "multi"),
+           cfg.get("raw_n_slots"), cfg.get("raw_m_slots"), cfg.get("raw_k_slots"))
     if _WS is None or _WS_KEY != key:
         _WS = WorkerState(cfg)
         _WS_KEY = key
@@ -639,6 +673,101 @@ def _padded_stack(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _padded_stack_raw(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """raw_x 基线：原始 x 字段按 batch 内最大 N/M/K pad（槽位索引与全局权重对齐）。"""
+    B = len(samples)
+    Nmax = max(s["raw_node_type"].shape[0] for s in samples)
+    Mmax = max(s["raw_pad_com"].shape[0] for s in samples)
+    Kmax = max(s["raw_net_array"].shape[0] for s in samples)
+    Pmax = Nmax + 1
+    raw_node_type = np.zeros((B, Nmax), dtype=np.float32)
+    raw_node_w = np.zeros((B, Nmax), dtype=np.float32)
+    raw_node_h = np.zeros((B, Nmax), dtype=np.float32)
+    raw_node_movable = np.zeros((B, Nmax), dtype=np.float32)
+    raw_node_state = np.zeros((B, Nmax, 9), dtype=np.float32)
+    raw_node_mask = np.zeros((B, Nmax), dtype=np.bool_)
+    raw_comp_ptr = np.zeros((B, Pmax), dtype=np.float32)
+    raw_comp_ptr_mask = np.zeros((B, Pmax), dtype=np.bool_)
+    raw_comp_ids = np.zeros((B, Mmax), dtype=np.float32)
+    raw_pad_com = np.zeros((B, Mmax), dtype=np.float32)
+    raw_pad_net = np.zeros((B, Mmax), dtype=np.float32)
+    raw_pad_x = np.zeros((B, Mmax), dtype=np.float32)
+    raw_pad_y = np.zeros((B, Mmax), dtype=np.float32)
+    raw_pad_w = np.zeros((B, Mmax), dtype=np.float32)
+    raw_pad_h = np.zeros((B, Mmax), dtype=np.float32)
+    raw_pad_lr = np.zeros((B, Mmax), dtype=np.float32)
+    raw_pad_mask = np.zeros((B, Mmax), dtype=np.bool_)
+    raw_net_array = np.zeros((B, Kmax, 3), dtype=np.float32)
+    raw_net_mask = np.zeros((B, Kmax), dtype=np.bool_)
+    raw_G = np.zeros((B, Nmax, Kmax), dtype=np.float32)
+    raw_spatial_fine = np.zeros((B, 3, GRID, GRID), dtype=np.float32)
+    raw_spatial_coarse = np.zeros((B, 1, COARSE, COARSE), dtype=np.float32)
+    raw_board = np.zeros((B, 2), dtype=np.float32)
+    y = np.zeros((B,), dtype=np.float32)
+    meta = []
+    for i, s in enumerate(samples):
+        n = s["raw_node_type"].shape[0]
+        m = s["raw_pad_com"].shape[0]
+        k = s["raw_net_array"].shape[0]
+        raw_node_type[i, :n] = s["raw_node_type"]
+        raw_node_w[i, :n] = s["raw_node_w"]
+        raw_node_h[i, :n] = s["raw_node_h"]
+        raw_node_movable[i, :n] = s["raw_node_movable"]
+        raw_node_state[i, :n] = s["raw_node_state"]
+        raw_node_mask[i, :n] = True
+        raw_comp_ptr[i, :n + 1] = s["raw_comp_ptr"]
+        raw_comp_ptr_mask[i, :n + 1] = True
+        raw_comp_ids[i, :m] = s["raw_comp_ids"]
+        raw_pad_com[i, :m] = s["raw_pad_com"]
+        raw_pad_net[i, :m] = s["raw_pad_net"]
+        raw_pad_x[i, :m] = s["raw_pad_x"]
+        raw_pad_y[i, :m] = s["raw_pad_y"]
+        raw_pad_w[i, :m] = s["raw_pad_w"]
+        raw_pad_h[i, :m] = s["raw_pad_h"]
+        raw_pad_lr[i, :m] = s["raw_pad_lr"]
+        raw_pad_mask[i, :m] = True
+        if k:
+            raw_net_array[i, :k] = s["raw_net_array"]
+            raw_net_mask[i, :k] = True
+            raw_G[i, :n, :k] = s["raw_G"]
+        raw_spatial_fine[i] = s["raw_spatial_fine"]
+        raw_spatial_coarse[i] = s["raw_spatial_coarse"]
+        raw_board[i] = s["raw_board"]
+        y[i] = s["y"]
+        meta.append(s["meta"])
+    return {
+        "raw_node_type": torch.from_numpy(raw_node_type),
+        "raw_node_w": torch.from_numpy(raw_node_w),
+        "raw_node_h": torch.from_numpy(raw_node_h),
+        "raw_node_movable": torch.from_numpy(raw_node_movable),
+        "raw_node_state": torch.from_numpy(raw_node_state),
+        "raw_node_mask": torch.from_numpy(raw_node_mask),
+        "raw_comp_ptr": torch.from_numpy(raw_comp_ptr),
+        "raw_comp_ptr_mask": torch.from_numpy(raw_comp_ptr_mask),
+        "raw_comp_ids": torch.from_numpy(raw_comp_ids),
+        "raw_pad_com": torch.from_numpy(raw_pad_com),
+        "raw_pad_net": torch.from_numpy(raw_pad_net),
+        "raw_pad_x": torch.from_numpy(raw_pad_x),
+        "raw_pad_y": torch.from_numpy(raw_pad_y),
+        "raw_pad_w": torch.from_numpy(raw_pad_w),
+        "raw_pad_h": torch.from_numpy(raw_pad_h),
+        "raw_pad_lr": torch.from_numpy(raw_pad_lr),
+        "raw_pad_mask": torch.from_numpy(raw_pad_mask),
+        "raw_net_array": torch.from_numpy(raw_net_array),
+        "raw_net_mask": torch.from_numpy(raw_net_mask),
+        "raw_G": torch.from_numpy(raw_G),
+        "raw_spatial_fine": torch.from_numpy(raw_spatial_fine),
+        "raw_spatial_coarse": torch.from_numpy(raw_spatial_coarse),
+        "raw_board": torch.from_numpy(raw_board),
+        "y": torch.from_numpy(y),
+        "_meta": meta,
+    }
+
+
+def _stack_samples(samples: List[Dict[str, Any]], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    return _padded_stack_raw(samples) if cfg.get("backbone") == "raw_x" else _padded_stack(samples)
+
+
 class TrainBatches(IterableDataset):
     """每 board 每 epoch 1 正 + 1 负，k 随机（正负同 k、同 S）；batch = 32 board × 2 = 64 状态。"""
 
@@ -694,10 +823,10 @@ class TrainBatches(IterableDataset):
                 bd, placed_idx, nx[placed_idx], ny[placed_idx], nrot[placed_idx], 0, "negative")
             buf.extend([pos, neg])
             if len(buf) >= 2 * self.bpb:
-                yield _padded_stack(buf)
+                yield _stack_samples(buf, self.cfg)
                 buf = []
         if buf:
-            yield _padded_stack(buf)
+            yield _stack_samples(buf, self.cfg)
 
 
 def _eval_placed(bd: BoardData, order: np.ndarray, entry: Dict[str, Any],
@@ -741,10 +870,10 @@ class EvalBatches(IterableDataset):
                                       0, e.get("source", "negative"), int(e["idx"]))
             buf.append(s)
             if len(buf) >= self.batch_size:
-                yield _padded_stack(buf)
+                yield _stack_samples(buf, self.cfg)
                 buf = []
         if buf:
-            yield _padded_stack(buf)
+            yield _stack_samples(buf, self.cfg)
 
 
 # ===================== 模型 =====================
@@ -766,6 +895,75 @@ class SpatialEncoder(nn.Module):
         hf = self.fc(self.conv(fine).flatten(1))
         hc = self.fc_coarse(coarse.flatten(1))
         return torch.cat([hf, hc], dim=-1)
+
+
+class RawXLinear(nn.Module):
+    """原始 x 线性基线：所有 raw x 数值字段逐元素加权求和（槽位索引共享权重），无手工特征/图编码。"""
+
+    def __init__(self, n_slots: int, m_slots: int, k_slots: int):
+        super().__init__()
+        self.n_slots = int(n_slots)
+        self.m_slots = int(m_slots)
+        self.k_slots = int(k_slots)
+
+        def _p(*shape: int) -> nn.Parameter:
+            t = torch.zeros(shape)
+            nn.init.normal_(t, std=1e-3)
+            return nn.Parameter(t)
+
+        self.w_board = _p(2)
+        self.w_node_type = _p(n_slots)
+        self.w_node_w = _p(n_slots)
+        self.w_node_h = _p(n_slots)
+        self.w_node_movable = _p(n_slots)
+        self.w_node_state = _p(n_slots, 9)
+        self.w_comp_ptr = _p(n_slots + 1)
+        self.w_comp_ids = _p(m_slots)
+        self.w_pad_com = _p(m_slots)
+        self.w_pad_net = _p(m_slots)
+        self.w_pad_x = _p(m_slots)
+        self.w_pad_y = _p(m_slots)
+        self.w_pad_w = _p(m_slots)
+        self.w_pad_h = _p(m_slots)
+        self.w_pad_lr = _p(m_slots)
+        self.w_net = _p(k_slots, 3)
+        self.w_G = _p(n_slots, k_slots)
+        self.w_fine = _p(3, GRID, GRID)
+        self.w_coarse = _p(1, COARSE, COARSE)
+        self.bias = nn.Parameter(torch.zeros(1))
+
+    def forward(self, b: Dict[str, Any]) -> torch.Tensor:
+        N = b["raw_node_type"].shape[1]
+        M = b["raw_pad_com"].shape[1]
+        K = b["raw_net_array"].shape[1]
+        if N > self.n_slots or M > self.m_slots or K > self.k_slots:
+            raise ValueError(f"raw_x batch 尺寸超槽位 N={N}/{self.n_slots} M={M}/{self.m_slots} K={K}/{self.k_slots}")
+        nm = b["raw_node_mask"].float()
+        pm = b["raw_pad_mask"].float()
+        km = b["raw_net_mask"].float()
+        s = (b["raw_board"] * self.w_board).sum(dim=1)
+        s = s + (b["raw_node_type"] * self.w_node_type[:N] * nm).sum(dim=1)
+        s = s + (b["raw_node_w"] * self.w_node_w[:N] * nm).sum(dim=1)
+        s = s + (b["raw_node_h"] * self.w_node_h[:N] * nm).sum(dim=1)
+        s = s + (b["raw_node_movable"] * self.w_node_movable[:N] * nm).sum(dim=1)
+        s = s + (b["raw_node_state"] * self.w_node_state[:N].unsqueeze(0)
+                 * nm.unsqueeze(-1)).sum(dim=(1, 2))
+        s = s + (b["raw_comp_ptr"] * self.w_comp_ptr[:N + 1]
+                 * b["raw_comp_ptr_mask"].float()).sum(dim=1)
+        s = s + (b["raw_comp_ids"] * self.w_comp_ids[:M] * pm).sum(dim=1)
+        s = s + (b["raw_pad_com"] * self.w_pad_com[:M] * pm).sum(dim=1)
+        s = s + (b["raw_pad_net"] * self.w_pad_net[:M] * pm).sum(dim=1)
+        s = s + (b["raw_pad_x"] * self.w_pad_x[:M] * pm).sum(dim=1)
+        s = s + (b["raw_pad_y"] * self.w_pad_y[:M] * pm).sum(dim=1)
+        s = s + (b["raw_pad_w"] * self.w_pad_w[:M] * pm).sum(dim=1)
+        s = s + (b["raw_pad_h"] * self.w_pad_h[:M] * pm).sum(dim=1)
+        s = s + (b["raw_pad_lr"] * self.w_pad_lr[:M] * pm).sum(dim=1)
+        s = s + (b["raw_net_array"] * self.w_net[:K].unsqueeze(0)
+                 * km.unsqueeze(-1)).sum(dim=(1, 2))
+        s = s + (b["raw_G"] * self.w_G[:N, :K].unsqueeze(0)).sum(dim=(1, 2))
+        s = s + (b["raw_spatial_fine"] * self.w_fine).sum(dim=(1, 2, 3))
+        s = s + (b["raw_spatial_coarse"] * self.w_coarse).sum(dim=(1, 2, 3))
+        return s + self.bias
 
 
 class DownstreamModel(nn.Module):
@@ -1124,7 +1322,7 @@ def _write_readme(out: str, cfg: Dict[str, Any], results: Dict[str, Any]) -> Non
         "",
         "## 配置摘要",
         "",
-        f"- graph_branch: `{cfg['graph_branch']}` (graph_dim={cfg['graph_dim']}, ckpt={cfg.get('graph_ckpt')})",
+        f"- backbone: `{cfg.get('backbone', 'multi')}`；graph_branch: `{cfg['graph_branch']}` (graph_dim={cfg['graph_dim']}, ckpt={cfg.get('graph_ckpt')})",
         f"- sampling: `{cfg['sampling']}`（正负同 k、同放置集合 S，仅位姿不同）",
         f"- train boards: {results['n_train_boards']}；val: {results['n_val_boards']}；test: {results['n_test_boards']}",
         f"- per board per epoch: 1 正 + 1 负；batch={cfg['batch_size']}；epochs={cfg['epochs']}；patience={cfg['patience']}",
@@ -1163,6 +1361,11 @@ def main() -> int:
     ap.add_argument("--traj-dir", default=os.path.join("result", "trajectories_full"))
     ap.add_argument("--split-file", default=os.path.join("result", "splits_full.json"))
     ap.add_argument("--out", default=os.path.join("runs", "downstream_v1"))
+    ap.add_argument("--backbone", choices=["multi", "raw_x"], default="multi",
+                    help="multi=多分支特征模型(+--graph-branch)；raw_x=原始 x 全字段 flatten 线性基线")
+    ap.add_argument("--raw-n-slots", type=int, default=1024)
+    ap.add_argument("--raw-m-slots", type=int, default=4096)
+    ap.add_argument("--raw-k-slots", type=int, default=512)
     ap.add_argument("--graph-branch", choices=["none", "vaeg", "moco", "pca"], default="vaeg")
     ap.add_argument("--graph-ckpt", default=None,
                     help="vaeg 默认 result/vgae_g/model.pt；moco 默认 result/moco_g_enhanced/model.pt")
@@ -1212,13 +1415,20 @@ def main() -> int:
         return 2
     os.makedirs(out, exist_ok=True)
 
-    graph_ckpt = args.graph_ckpt
-    if args.graph_branch == "vaeg" and not graph_ckpt:
-        graph_ckpt = os.path.join("result", "vgae_g", "model.pt")
-    if args.graph_branch == "moco" and not graph_ckpt:
-        graph_ckpt = os.path.join("result", "moco_g_enhanced", "model.pt")
-    graph_ckpt = os.path.abspath(graph_ckpt) if graph_ckpt else None
-    graph_dim = _graph_dim_of(args.graph_branch, graph_ckpt)
+    backbone = args.backbone
+    if backbone == "raw_x":
+        graph_branch = "none"
+        graph_ckpt = None
+        graph_dim = 0
+    else:
+        graph_branch = args.graph_branch
+        graph_ckpt = args.graph_ckpt
+        if graph_branch == "vaeg" and not graph_ckpt:
+            graph_ckpt = os.path.join("result", "vgae_g", "model.pt")
+        if graph_branch == "moco" and not graph_ckpt:
+            graph_ckpt = os.path.join("result", "moco_g_enhanced", "model.pt")
+        graph_ckpt = os.path.abspath(graph_ckpt) if graph_ckpt else None
+        graph_dim = _graph_dim_of(graph_branch, graph_ckpt)
     # 读轨迹 index 获取板数
     with open(os.path.join(traj_dir, "index.json"), encoding="utf-8") as fh:
         traj_index = json.load(fh)
@@ -1243,7 +1453,10 @@ def main() -> int:
 
     cfg: Dict[str, Any] = {
         "x_dir": x_dir, "traj_dir": traj_dir, "split_file": split_file,
-        "graph_branch": args.graph_branch, "graph_ckpt": graph_ckpt, "graph_dim": graph_dim,
+        "backbone": backbone,
+        "raw_n_slots": int(args.raw_n_slots), "raw_m_slots": int(args.raw_m_slots),
+        "raw_k_slots": int(args.raw_k_slots),
+        "graph_branch": graph_branch, "graph_ckpt": graph_ckpt, "graph_dim": graph_dim,
         "sampling": args.sampling, "seed": args.seed, "eval_seed": args.eval_seed,
         "workers": args.workers, "eval_per_side": args.eval_per_side,
     }
@@ -1263,14 +1476,22 @@ def main() -> int:
     _copy_trajectories(traj_dir, os.path.join(out, "trajectories"))
 
     node_dim = 48 + 9 + graph_dim
-    model_cfg = {"node_dim": node_dim, "graph_dim": graph_dim, "graph_branch": args.graph_branch,
-                 "spatial": "conv(3->16->32->64, pool3x3)+coarse_mlp",
-                 "pool": "masked_mean(valid)+masked_mean(placed/active)",
-                 "head": "MLP(->128->64->1)", "dropout": 0.1}
+    if backbone == "raw_x":
+        model_cfg = {"backbone": "raw_x",
+                     "raw_slots": {"N": int(args.raw_n_slots), "M": int(args.raw_m_slots),
+                                   "K": int(args.raw_k_slots)},
+                     "description": "flatten raw x fields -> logistic linear classifier (no pooling/CNN/G encoder)"}
+    else:
+        model_cfg = {"backbone": "multi", "node_dim": node_dim,
+                     "graph_dim": graph_dim, "graph_branch": graph_branch,
+                     "spatial": "conv(3->16->32->64, pool3x3)+coarse_mlp",
+                     "pool": "masked_mean(valid)+masked_mean(placed/active)",
+                     "head": "MLP(->128->64->1)", "dropout": 0.1}
     config = dict(vars(args))
     config.update({
         "x_dir": x_dir, "traj_dir": traj_dir, "split_file": split_file,
-        "out": out, "graph_ckpt": graph_ckpt, "graph_dim": graph_dim,
+        "out": out, "backbone": backbone, "graph_branch": graph_branch,
+        "graph_ckpt": graph_ckpt, "graph_dim": graph_dim,
         "model": model_cfg,
         "split_counts": {g: len(v) for g, v in groups.items()},
         "manifest_counts": {"val": len(val_manifest), "test": len(test_manifest)},
@@ -1291,10 +1512,14 @@ def main() -> int:
     }
     _write_json(os.path.join(out, "data_manifest.json"), data_manifest)
 
-    model = DownstreamModel(node_dim).to(device)
+    if backbone == "raw_x":
+        model = RawXLinear(int(args.raw_n_slots), int(args.raw_m_slots),
+                           int(args.raw_k_slots)).to(device)
+    else:
+        model = DownstreamModel(node_dim).to(device)
     n_params = int(sum(p.numel() for p in model.parameters()))
-    print(f"device={device} graph_branch={args.graph_branch} graph_dim={graph_dim} "
-          f"node_dim={node_dim} params={n_params} sampling={args.sampling}")
+    print(f"device={device} backbone={backbone} graph_branch={graph_branch} "
+          f"graph_dim={graph_dim} node_dim={node_dim} params={n_params} sampling={args.sampling}")
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     # 日志双写
@@ -1481,8 +1706,10 @@ def main() -> int:
                 "wait", "train_s", "val_s"])
     _write_json(os.path.join(out, "train", "history.json"), history)
     torch.save({"state_dict": model.state_dict(),
-                "config": {"node_dim": node_dim, "graph_dim": graph_dim,
-                           "graph_branch": args.graph_branch},
+                "config": {"backbone": backbone, "node_dim": node_dim, "graph_dim": graph_dim,
+                           "graph_branch": graph_branch,
+                           "raw_slots": {"N": int(args.raw_n_slots), "M": int(args.raw_m_slots),
+                                         "K": int(args.raw_k_slots)}},
                 "epoch": best_epoch, "val_metrics": best_val_metrics}, os.path.join(out, "train", "best.pt"))
     with open(os.path.join(out, "train", "stdout.log"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(log_lines) + "\n")
