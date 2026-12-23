@@ -436,6 +436,43 @@ def test_positive_random_removal_excludes_removed_dynamic_parts(tmp_path):
     assert one_only["net_array"][0, 0] == 1.0
 
 
+def test_field_features_no_expert_net_leak_and_pad_mask(tmp_path):
+    """新 field 特征：不读 expert_net；未放置元件的 pad 被 pad_mask 剔除。"""
+    x_dir, _ = _make_traj_dir(tmp_path, {"a": (
+        np.asarray([0.1, 0.3, 0.5, 0.7], np.float32),
+        np.full((4,), 0.2, np.float32), np.zeros((4,), np.int8))})
+    p1 = os.path.join(x_dir, "boards", "a.npz")
+    with np.load(p1, allow_pickle=False) as z:
+        raw = {k: z[k] for k in z.files}
+    mod = dict(raw)
+    mod["net_array"] = raw["net_array"].copy()
+    mod["net_array"][:, 1:] = 99.0        # 专家 net bbox 大幅改变（应被忽略）
+    p2 = tmp_path / "a_netchanged.npz"
+    np.savez_compressed(p2, **mod)
+    bd1 = td.BoardData(p1, "a")
+    bd2 = td.BoardData(str(p2), "a2")
+    assert np.allclose(bd1.net_static2, bd2.net_static2)
+    assert np.allclose(bd1.net_static3, bd2.net_static3)
+    assert np.allclose(bd1.net_static4, bd2.net_static4)
+    ws = object.__new__(td.WorkerState)
+    ws.backbone = "field"
+    ws.g_encoder = "baseline"
+    placed = np.asarray([0, 2], dtype=np.int64)
+    outs = []
+    for bd in (bd1, bd2):
+        st = ws.rebuild(bd, placed, bd.expert_xy[placed, 0], bd.expert_xy[placed, 1],
+                        bd.expert_rot[placed])
+        fs = ws._build_field_sample(bd, st, {"board": bd.name}, 123, 1)
+        assert fs["node_state"].shape == (4, 9)
+        assert fs["pad_feat"].shape == (4, 10)
+        assert fs["pad_mask"].tolist() == [True, False, True, False]
+        assert fs["net_feat"].shape == (1, 7)
+        assert fs["g"].shape == (4, 1)
+        outs.append(fs)
+    for k in ("node_state", "pad_feat", "pad_mask", "net_feat", "g", "spatial_fine"):
+        assert np.allclose(outs[0][k], outs[1][k])
+
+
 def _raw_sample(n, m, k, y):
     return {
         "raw_board": np.asarray([100.0, 50.0], dtype=np.float32),

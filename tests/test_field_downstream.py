@@ -1,0 +1,263 @@
+# -*- coding: utf-8 -*-
+"""新标准：field 基线分类器 + 固定 128 维图级瓶颈 VGAE 的纯函数/模型单测（不训练）。"""
+from __future__ import annotations
+
+import os
+import sys
+from typing import Any, Dict
+
+import numpy as np
+import pytest
+import torch
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+for _p in (ROOT, SCRIPTS):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from utils.field_downstream_model import (  # noqa: E402
+    FIELD_DIM, FIELD_NAMES, FieldBaselineModel)
+from utils.vgae_global_model import (  # noqa: E402
+    GlobalBipartiteVGAE, kl_gaussian)
+import vgae_g_global as vg  # noqa: E402
+
+
+def _field_batch(B=2, N=3, M=4, K=2, seed=0):
+    rng = np.random.default_rng(seed)
+    b: Dict[str, torch.Tensor] = {
+        "node_type_id": torch.from_numpy(rng.integers(0, 45, size=(B, N)).astype(np.int64)),
+        "node_w": torch.from_numpy(rng.random((B, N)).astype(np.float32)),
+        "node_h": torch.from_numpy(rng.random((B, N)).astype(np.float32)),
+        "node_movable": torch.from_numpy(rng.integers(0, 2, size=(B, N)).astype(np.float32)),
+        "node_state": torch.from_numpy(rng.random((B, N, 9)).astype(np.float32)),
+        "node_mask": torch.ones((B, N), dtype=torch.bool),
+        "pad_feat": torch.from_numpy(rng.random((B, M, 10)).astype(np.float32)),
+        "pad_mask": torch.ones((B, M), dtype=torch.bool),
+        "net_feat": torch.from_numpy(rng.random((B, K, 7)).astype(np.float32)),
+        "net_mask": torch.ones((B, K), dtype=torch.bool),
+        "g": torch.from_numpy(rng.integers(0, 2, size=(B, N, K)).astype(np.bool_)),
+        "spatial_fine": torch.from_numpy(rng.random((B, 3, 200, 200)).astype(np.float32)),
+        "spatial_coarse": torch.from_numpy(rng.random((B, 1, 20, 20)).astype(np.float32)),
+        "board": torch.from_numpy(rng.random((B, 2)).astype(np.float32) + 0.5),
+    }
+    return b
+
+
+def test_field_encoders_and_classifier_shapes():
+    m = FieldBaselineModel(g_encoder="baseline", field_mode="all")
+    outs = m.field_outputs(_field_batch())
+    assert set(outs) == set(FIELD_NAMES)
+    for n in ("node", "pad", "net", "g", "spatial"):
+        assert outs[n].shape == (2, FIELD_DIM)
+    assert outs["board"].shape == (2, 2)          # <10 维直接接入
+    assert m.input_dim == 5 * FIELD_DIM + 2 == 642
+    logits = m(_field_batch())
+    assert logits.shape == (2,) and torch.isfinite(logits).all()
+
+
+def test_field_g_only_is_pure_g_and_zero_fields_keep_dim():
+    b1 = _field_batch(seed=1)
+    b2 = {k: v.clone() for k, v in b1.items()}
+    # 改掉除 G 外所有字段
+    for k in ("node_state", "pad_feat", "net_feat", "spatial_fine",
+              "spatial_coarse", "board"):
+        if k == "board":
+            b2[k] = b2[k] + 0.25
+        else:
+            b2[k] = torch.randn_like(b2[k])
+    m_only = FieldBaselineModel(g_encoder="baseline", field_mode="g_only")
+    m_only.eval()
+    o1 = m_only.field_outputs(b1)
+    o2 = m_only.field_outputs(b2)
+    for k in FIELD_NAMES:
+        if k != "g":
+            assert torch.count_nonzero(o1[k]) == 0 and torch.count_nonzero(o2[k]) == 0
+    assert torch.allclose(o1["g"], o2["g"])
+    with torch.no_grad():
+        assert torch.allclose(m_only(b1), m_only(b2), atol=1e-6)
+
+    m_zero = FieldBaselineModel(g_encoder="baseline", field_mode="all",
+                                zero_fields=["node", "pad", "g"])
+    m_zero.eval()
+    oz = m_zero.field_outputs(b1)
+    for k in ("node", "pad", "g"):
+        assert torch.count_nonzero(oz[k]) == 0
+    assert m_zero.input_dim == 642
+    with torch.no_grad():
+        assert torch.isfinite(m_zero(b1)).all()
+
+
+def test_field_padding_invariance():
+    b_small = _field_batch(B=1, N=3, M=4, K=2, seed=3)
+    b_big = {k: v.clone() for k, v in b_small.items()}
+    # 追加 2 个无效 node / 1 个无效 pad / 1 个无效 net
+    b_big["node_type_id"] = torch.cat(
+        [b_small["node_type_id"], torch.zeros((1, 2), dtype=torch.int64)], dim=1)
+    for k in ("node_w", "node_h", "node_movable"):
+        b_big[k] = torch.cat([b_small[k], torch.randn((1, 2))], dim=1)
+    b_big["node_state"] = torch.cat([b_small["node_state"], torch.randn((1, 2, 9))], dim=1)
+    b_big["node_mask"] = torch.cat([b_small["node_mask"], torch.zeros((1, 2), dtype=torch.bool)], dim=1)
+    b_big["pad_feat"] = torch.cat([b_small["pad_feat"], torch.randn((1, 1, 10))], dim=1)
+    b_big["pad_mask"] = torch.cat([b_small["pad_mask"], torch.zeros((1, 1), dtype=torch.bool)], dim=1)
+    b_big["net_feat"] = torch.cat([b_small["net_feat"], torch.randn((1, 1, 7))], dim=1)
+    b_big["net_mask"] = torch.cat([b_small["net_mask"], torch.zeros((1, 1), dtype=torch.bool)], dim=1)
+    # G 追加行/列；有效子块仍是原 G
+    g = torch.zeros((1, 5, 3), dtype=torch.bool)
+    g[:, :3, :2] = b_small["g"]
+    b_big["g"] = g
+    m = FieldBaselineModel(g_encoder="baseline", field_mode="all")
+    m.eval()
+    with torch.no_grad():
+        o_s = m(b_small)
+        o_b = m(b_big)
+    assert torch.allclose(o_s, o_b, atol=1e-5)
+
+
+def test_field_vgae_g_encoder_interface():
+    b = _field_batch(B=2, N=3, M=4, K=2, seed=4)
+    b.pop("g")
+    b["g_vgae"] = torch.zeros((2, 128))
+    m = FieldBaselineModel(g_encoder="vgae", field_mode="g_only")
+    m.eval()
+    assert m.enc_g is None
+    with torch.no_grad():
+        out0 = m(b)
+        b2 = dict(b)
+        b2["g_vgae"] = torch.randn((2, 128))
+        out1 = m(b2)
+        assert not torch.allclose(out0, out1)
+        bad = {k: v for k, v in b.items() if k != "g_vgae"}
+        with pytest.raises(KeyError):
+            m(bad)
+
+
+def test_field_g_encoder_k0_and_masked_empty():
+    b = _field_batch(B=1, N=3, M=4, K=0, seed=5)
+    m = FieldBaselineModel(g_encoder="baseline", field_mode="g_only")
+    outs = m.field_outputs(b)
+    assert outs["g"].shape == (1, 128)
+    assert torch.count_nonzero(outs["g"]) == 0
+    assert torch.isfinite(m(b)).all()
+
+
+# ---------------------- 固定 128 维 VGAE ----------------------
+
+
+def _vgae_batch(B=2, N=4, K=3, seed=0, node_mask=None, net_mask=None):
+    rng = np.random.default_rng(seed)
+    xc = torch.from_numpy(rng.random((B, N, 48)).astype(np.float32))
+    xn = torch.from_numpy(rng.random((B, K, 2)).astype(np.float32))
+    adj = torch.from_numpy((rng.random((B, N, K)) > 0.7).astype(np.float32))
+    nm = torch.ones((B, N), dtype=torch.bool) if node_mask is None else node_mask
+    km = torch.ones((B, K), dtype=torch.bool) if net_mask is None else net_mask
+    return xc, xn, adj, nm, km
+
+
+def test_global_vgae_fixed_z_and_shapes():
+    m = GlobalBipartiteVGAE(c_dim=48, n_dim=2, hidden=8, z_dim=128, dec_dim=8,
+                            slot_dim=8, n_slots=16, k_slots=16)
+    m.eval()
+    xc, xn, adj, nm, km = _vgae_batch(B=2, N=4, K=3)
+    out = m(xc, xn, adj, nm, km, sample=False)
+    assert out["z"].shape == (2, 128)
+    assert out["mu"].shape == (2, 128) and out["lv"].shape == (2, 128)
+    assert out["logits"].shape == (2, 4, 3)
+    assert out["edge_mask"].shape == (2, 4, 3)
+    assert torch.isfinite(out["logits"]).all()
+    assert torch.allclose(out["z"], out["mu"])
+    z = m.encode_z(xc, xn, adj, nm, km)
+    assert z.shape == (2, 128) and torch.allclose(z, out["mu"])
+    kl = kl_gaussian(out["mu"], out["lv"])
+    assert kl.shape == (2,) and torch.isfinite(kl).all()
+    # KL 在 mu=0, lv=0 时为 0
+    assert torch.allclose(kl_gaussian(torch.zeros_like(out["mu"]),
+                                      torch.zeros_like(out["lv"])), torch.zeros(2), atol=1e-6)
+    # train 重参数化后 z != mu（随机）
+    m.train()
+    out_t = m(xc, xn, adj, nm, km)
+    assert out_t["z"].shape == (2, 128)
+
+
+def test_global_vgae_fixed_z_independent_of_node_count_and_padding():
+    m = GlobalBipartiteVGAE(c_dim=48, n_dim=2, hidden=8, z_dim=128, dec_dim=8,
+                            slot_dim=8, n_slots=16, k_slots=16)
+    m.eval()
+    # 同一板：N=2,K=2；padding 到 N=4,K=3，新增行/列 mask=0 且输入/邻接 0
+    xc = torch.randn((1, 2, 48))
+    xn = torch.randn((1, 2, 2))
+    adj = torch.tensor([[[1., 0.], [0., 1.]]])
+    nm = torch.ones((1, 2), dtype=torch.bool)
+    km = torch.ones((1, 2), dtype=torch.bool)
+    with torch.no_grad():
+        o_small = m(xc, xn, adj, nm, km, sample=False)
+        xc_b = torch.zeros((1, 4, 48)); xc_b[:, :2] = xc
+        xn_b = torch.zeros((1, 3, 2)); xn_b[:, :2] = xn
+        adj_b = torch.zeros((1, 4, 3)); adj_b[:, :2, :2] = adj
+        nm_b = torch.tensor([[1, 1, 0, 0]], dtype=torch.bool)
+        km_b = torch.tensor([[1, 1, 0]], dtype=torch.bool)
+        o_big = m(xc_b, xn_b, adj_b, nm_b, km_b, sample=False)
+    assert o_big["z"].shape == o_small["z"].shape == (1, 128)
+    assert torch.allclose(o_small["z"], o_big["z"], atol=1e-5)
+    assert torch.allclose(o_small["logits"], o_big["logits"][:, :2, :2], atol=1e-5)
+    # 不同 N/K 的两块板输出同一个固定 128 维形状
+    xc2, xn2, adj2, nm2, km2 = _vgae_batch(B=2, N=5, K=4)
+    assert m(xc2, xn2, adj2, nm2, km2, sample=False)["z"].shape == (2, 128)
+
+
+def test_global_vgae_mask_and_k0_cases():
+    m = GlobalBipartiteVGAE(c_dim=48, n_dim=2, hidden=8, z_dim=128, dec_dim=8,
+                            slot_dim=8, n_slots=16, k_slots=16)
+    m.eval()
+    # net 全 padding（K=0）：不产生 NaN，z 仍为 128，logits 形状 (B,N,0)
+    xc = torch.randn((1, 2, 48))
+    xn = torch.zeros((1, 0, 2))
+    adj = torch.zeros((1, 2, 0))
+    nm = torch.ones((1, 2), dtype=torch.bool)
+    km = torch.zeros((1, 0), dtype=torch.bool)
+    out = m(xc, xn, adj, nm, km, sample=False)
+    assert out["z"].shape == (1, 128) and torch.isfinite(out["z"]).all()
+    assert out["logits"].shape == (1, 2, 0)
+    # 全 mask 侧 pooling 不 NaN
+    xc2, xn2, adj2, nm2, km2 = _vgae_batch(B=1, N=2, K=2)
+    nm2[:] = False
+    out2 = m(xc2, xn2, adj2, nm2, km2, sample=False)
+    assert torch.isfinite(out2["z"]).all()
+
+
+def test_vgae_global_load_record_ignores_expert_net(tmp_path):
+    """泄漏回归：`expert_net`（原始 x 的 net_array 专家 bbox）不得进入 VGAE 静态特征。"""
+    def make(path, net_bbox_scale):
+        n, k, M = 3, 2, 4
+        node_type = np.asarray([0, 10, 20], dtype=np.int16)
+        node_w = np.asarray([0.01, 0.02, 0.03], dtype=np.float32)
+        node_h = np.asarray([0.02, 0.03, 0.04], dtype=np.float32)
+        movable = np.ones((n,), dtype=np.bool_)
+        node_mask = np.ones((n,), dtype=np.bool_)
+        net_mask = np.ones((k,), dtype=np.bool_)
+        G = np.asarray([[1, 0], [1, 1], [0, 1]], dtype=np.bool_)
+        # G 里为 n×k，但 packed x 的 G 是固定槽；_load_record 用前 n,k
+        G_full = np.zeros((4, 3), dtype=np.bool_)
+        G_full[:n, :k] = G
+        pad_net = np.asarray([0, 1, -1, 0], dtype=np.int32)
+        pad_mask = np.ones((M,), dtype=np.bool_)
+        net_array = np.zeros((k, 3), dtype=np.float32)
+        net_array[:, 1] = 0.99 * net_bbox_scale
+        net_array[:, 2] = 0.98 * net_bbox_scale
+        np.savez_compressed(
+            path, node_type_id=node_type, node_w_norm=node_w, node_h_norm=node_h,
+            node_is_movable=movable, node_mask=node_mask, net_mask=net_mask,
+            G=G_full, pad_net_id=pad_net, pad_mask=pad_mask, net_array=net_array)
+    p1, p2 = tmp_path / "a.npz", tmp_path / "b.npz"
+    make(p1, 1.0)
+    make(p2, 99.0)
+    r1 = vg._load_record(str(p1))
+    r2 = vg._load_record(str(p2))
+    assert r1 is not None and r2 is not None
+    for a, b in zip(r1, r2):
+        assert np.array_equal(a, b)
+    xc, xn, G = r1
+    assert xc.shape == (3, 48) and xn.shape == (2, 2) and G.shape == (3, 2)
+    # 静态 net 特征只由 pad 数/G 度决定
+    assert np.allclose(xn[:, 0], np.log1p(np.asarray([2, 1], dtype=np.float32)))
+    assert np.allclose(xn[:, 1], np.log1p(np.asarray([2, 2], dtype=np.float32)))

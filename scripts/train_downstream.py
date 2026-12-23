@@ -235,17 +235,23 @@ class BoardData:
         self.net_total = np.bincount(self.pad_net[self.pad_net >= 0], minlength=self.K).astype(np.float32) \
             if self.K else np.zeros((0,), dtype=np.float32)
         self.net_deg = self.G.sum(axis=0).astype(np.float32)
-        ez = np.zeros((self.K, 3), dtype=np.float32)
+        # 静态 net 特征只用图/pad 统计（net_total, net_deg）；不再用 expert_net 专家 bbox 防止泄漏
         if self.K:
-            ez[:, 0] = np.log1p(self.expert_net[:, 0])
-            ez[:, 1] = self.expert_net[:, 1]
-            ez[:, 2] = self.expert_net[:, 2]
+            ez = np.stack([
+                np.log1p(self.net_total), np.log1p(self.net_deg),
+                np.zeros((self.K,), dtype=np.float32)], axis=1).astype(np.float32)
+            self.net_static4 = np.stack([
+                np.log1p(self.net_total), np.log1p(self.net_deg),
+                np.zeros((self.K,), dtype=np.float32),
+                np.zeros((self.K,), dtype=np.float32)], axis=1).astype(np.float32)
+        else:
+            ez = np.zeros((0, 3), dtype=np.float32)
+            self.net_static4 = np.zeros((0, 4), dtype=np.float32)
         self.net_static3 = ez
-        self.net_static4 = (np.stack([
-            np.log1p(self.net_total), np.log1p(self.net_deg),
-            self.expert_net[:, 1] if self.K else np.zeros((0,)),
-            self.expert_net[:, 2] if self.K else np.zeros((0,))], axis=1).astype(np.float32)
-            if self.K else np.zeros((0, 4), dtype=np.float32))
+        # 新标准 field/G encoder 用：纯静态图统计（不再含 expert_net 专家 bbox，防泄漏）
+        self.net_static2 = (np.stack([
+            np.log1p(self.net_total), np.log1p(self.net_deg)], axis=1).astype(np.float32)
+            if self.K else np.zeros((0, 2), dtype=np.float32))
         lr_oh = np.zeros((self.M, 3), dtype=np.float32)
         if self.M:
             lr_oh[np.arange(self.M), np.clip(self.pad_lr, 0, 2)] = 1.0
@@ -278,6 +284,7 @@ class WorkerState:
         self.branch = cfg["graph_branch"]
         self.g_dim = int(cfg["graph_dim"])
         self.backbone = cfg.get("backbone", "multi")
+        self.g_encoder = cfg.get("g_encoder", "baseline")
         self.ambiguous_skipped = 0
         # 轨迹
         with open(os.path.join(self.traj_dir, "index.json"), encoding="utf-8") as fh:
@@ -297,7 +304,10 @@ class WorkerState:
         self.pos_of = {b: i for i, b in enumerate(idx["board_order"])}
         self._boards: "OrderedDict[str, BoardData]" = OrderedDict()
         self._g_model = None
+        self._field_g_model = None
         self._load_graph_model()
+        if self.backbone == "field" and self.g_encoder == "vgae":
+            self._load_field_g_model()
 
     # ---- 轨迹读取 ----
     def order(self, board: str) -> np.ndarray:
@@ -394,6 +404,44 @@ class WorkerState:
             raise ValueError(f"未知 graph_branch={branch}")
         if self._g_dim_actual != self.g_dim:
             raise ValueError(f"graph_dim 配置 {self.g_dim} ≠ checkpoint 实际 {self._g_dim_actual}")
+
+    def _load_field_g_model(self) -> None:
+        """field backbone + g_encoder=vgae：加载固定 128 维图级瓶颈 VGAE。"""
+        from utils.vgae_global_model import GlobalBipartiteVGAE
+        ckpt = self.cfg.get("graph_ckpt")
+        if not ckpt or not os.path.isfile(ckpt):
+            raise FileNotFoundError(f"g_encoder=vgae 需要有效的 --graph-ckpt：{ckpt}")
+        blob = torch.load(ckpt, map_location="cpu", weights_only=False)
+        if not isinstance(blob, dict) or "state_dict" not in blob or "config" not in blob:
+            raise ValueError(f"VGAE global checkpoint 格式不符（需 state_dict+config）：{ckpt}")
+        m = GlobalBipartiteVGAE.from_config(blob["config"])
+        m.load_state_dict(blob["state_dict"])
+        m.eval()
+        for p in m.parameters():
+            p.requires_grad_(False)
+        self._field_g_model = m
+        z_dim = int(blob["config"].get("z_dim", 128))
+        if z_dim != self.g_dim:
+            raise ValueError(f"graph_dim={self.g_dim} 与 VGAE z_dim={z_dim} 不一致")
+
+    def _field_vgae_z(self, bd: BoardData) -> np.ndarray:
+        """静态 G 字段的 VGAE 固定 z_g（按板缓存；K=0 返回零向量）。"""
+        got = bd._graph_cache.get("field_vgae_z")
+        if got is not None:
+            return got
+        dim = max(int(self.g_dim), 1)
+        if bd.K == 0 or bd.N == 0:
+            z = np.zeros((dim,), dtype=np.float32)
+        else:
+            xc = torch.from_numpy(bd.node_static48)[None]
+            xn = torch.from_numpy(bd.net_static2)[None]
+            adj = torch.from_numpy(bd.G.astype(np.float32))[None]
+            nm = torch.ones((1, bd.N), dtype=torch.bool)
+            km = torch.ones((1, bd.K), dtype=torch.bool)
+            with torch.no_grad():
+                z = self._field_g_model.encode_z(xc, xn, adj, nm, km)[0].cpu().numpy().astype(np.float32)
+        bd._graph_cache["field_vgae_z"] = z
+        return z
 
     def _graph_embed(self, bd: BoardData, node_state: np.ndarray, net_array: np.ndarray,
                      net_log1p_wh: np.ndarray) -> Optional[np.ndarray]:
@@ -538,6 +586,68 @@ class WorkerState:
                 "spatial_fine": spatial_fine, "spatial_coarse": s_coarse,
                 "pp": pp, "gxn": gxn, "gyn": gyn}
 
+    def _build_field_sample(self, bd: BoardData, st: Dict[str, Any],
+                            meta: Dict[str, Any], state_hash: int, y: int) -> Dict[str, Any]:
+        """新标准 field backbone：返回按字段分组的标准化原始特征（预处理在数据侧完成）。
+
+        - 不读取 expert_net（防专家布局泄漏）；
+        - 被剔除/未放置元件的 pad 通过 pad_mask=pp 屏蔽（其 pad 不参与 pad 字段编码）；
+        - net 只保留动态 net_array + 静态 net_total/net_deg；
+        - G 字段：baseline 给原始二值 G；vgae 给固定 128 维 z_g（替换 G 字段 encoder 输出）。
+        """
+        ns = st["node_state"]
+        L = max(float(bd.L), 1e-9)
+        H = max(float(bd.H), 1e-9)
+        pp = st["pp"].astype(np.bool_)
+        M = bd.M
+        lr_oh = np.zeros((M, 3), dtype=np.float32)
+        if M:
+            lr_oh[np.arange(M), np.clip(bd.pad_lr, 0, 2)] = 1.0
+        pad_feat = np.concatenate([
+            (bd.pad_x / L)[:, None].astype(np.float32),
+            (bd.pad_y / H)[:, None].astype(np.float32),
+            (bd.pad_w / L)[:, None].astype(np.float32),
+            (bd.pad_h / H)[:, None].astype(np.float32),
+            lr_oh,
+            pp.astype(np.float32)[:, None],
+            (st["gxn"] * pp)[:, None].astype(np.float32),
+            (st["gyn"] * pp)[:, None].astype(np.float32),
+        ], axis=1).astype(np.float32) if M else np.zeros((0, 10), dtype=np.float32)
+        K = bd.K
+        if K:
+            net_arr = st["net_array"]
+            npl = net_arr[:, 0]
+            active = (npl > 0).astype(np.float32)
+            frac = npl / np.maximum(bd.net_total, 1.0)
+            net_feat = np.stack([
+                np.log1p(npl), frac, net_arr[:, 1], net_arr[:, 2], active,
+                np.log1p(bd.net_total), np.log1p(bd.net_deg)], axis=1).astype(np.float32)
+            net_mask = np.ones((K,), dtype=np.bool_)
+        else:
+            net_feat = np.zeros((0, 7), dtype=np.float32)
+            net_mask = np.zeros((0,), dtype=np.bool_)
+        out: Dict[str, Any] = {
+            "node_type_id": bd.node_type.astype(np.int64),
+            "node_w": bd.node_w.astype(np.float32),
+            "node_h": bd.node_h.astype(np.float32),
+            "node_movable": bd.node_movable.astype(np.float32),
+            "node_state": ns.astype(np.float32),
+            "node_mask": np.ones((bd.N,), dtype=np.bool_),
+            "pad_feat": pad_feat,
+            "pad_mask": pp.copy(),                    # 未放置元件的 pad 不参与字段编码
+            "net_feat": net_feat,
+            "net_mask": net_mask,
+            "spatial_fine": st["spatial_fine"],
+            "spatial_coarse": st["spatial_coarse"],
+            "board": np.asarray([L / 100.0, H / 100.0], dtype=np.float32),
+            "y": int(y), "state_hash": int(state_hash), "meta": meta,
+        }
+        if self.g_encoder == "vgae":
+            out["g_vgae"] = self._field_vgae_z(bd)
+        else:
+            out["g"] = bd.G.astype(np.bool_)
+        return out
+
     def build_features(self, bd: BoardData, placed_idx: np.ndarray,
                        pose_x: np.ndarray, pose_y: np.ndarray, pose_rot: np.ndarray,
                        y: int, source: str, idx: int = -1) -> Dict[str, Any]:
@@ -553,6 +663,8 @@ class WorkerState:
         state_hash = int.from_bytes(h.digest(), "little")
         meta = {"board": bd.name, "k": k, "y": int(y), "progress": float(progress_val),
                 "source": source, "hash": int(state_hash), "idx": int(idx)}
+        if self.backbone == "field":
+            return self._build_field_sample(bd, st, meta, state_hash, y)
         if self.backbone == "raw_x":
             # 直接使用原始 x 字段（槽位形式），不做人工 pooling/CNN/图编码
             if bd.N > int(self.cfg["raw_n_slots"]) or bd.M > int(self.cfg["raw_m_slots"]) \
@@ -626,7 +738,7 @@ class WorkerState:
 def _ensure_worker(cfg: Dict[str, Any]) -> WorkerState:
     global _WS, _WS_KEY
     key = (cfg["x_dir"], cfg["traj_dir"], cfg["graph_branch"], cfg.get("graph_ckpt"),
-           cfg["graph_dim"], cfg.get("backbone", "multi"),
+           cfg["graph_dim"], cfg.get("backbone", "multi"), cfg.get("g_encoder", "baseline"),
            cfg.get("raw_n_slots"), cfg.get("raw_m_slots"), cfg.get("raw_k_slots"))
     if _WS is None or _WS_KEY != key:
         _WS = WorkerState(cfg)
@@ -805,8 +917,84 @@ def _padded_stack_raw(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _padded_stack_field(samples: List[Dict[str, Any]], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    B = len(samples)
+    Nmax = max(s["node_type_id"].shape[0] for s in samples)
+    Mmax = max(s["pad_feat"].shape[0] for s in samples)
+    Kmax = max(s["net_feat"].shape[0] for s in samples)
+    node_type_id = np.zeros((B, Nmax), dtype=np.int64)
+    node_w = np.zeros((B, Nmax), dtype=np.float32)
+    node_h = np.zeros((B, Nmax), dtype=np.float32)
+    node_movable = np.zeros((B, Nmax), dtype=np.float32)
+    node_state = np.zeros((B, Nmax, 9), dtype=np.float32)
+    node_mask = np.zeros((B, Nmax), dtype=np.bool_)
+    pad_feat = np.zeros((B, Mmax, 10), dtype=np.float32)
+    pad_mask = np.zeros((B, Mmax), dtype=np.bool_)
+    net_feat = np.zeros((B, Kmax, 7), dtype=np.float32)
+    net_mask = np.zeros((B, Kmax), dtype=np.bool_)
+    fine = np.zeros((B, 3, GRID, GRID), dtype=np.float32)
+    coarse = np.zeros((B, 1, COARSE, COARSE), dtype=np.float32)
+    board = np.zeros((B, 2), dtype=np.float32)
+    y = np.zeros((B,), dtype=np.float32)
+    meta = []
+    has_g = "g" in samples[0]
+    g = np.zeros((B, Nmax, Kmax), dtype=np.bool_) if has_g else None
+    g_vgae = np.zeros((B, 128), dtype=np.float32) if not has_g else None
+    for i, s in enumerate(samples):
+        n = s["node_type_id"].shape[0]
+        m = s["pad_feat"].shape[0]
+        k = s["net_feat"].shape[0]
+        node_type_id[i, :n] = s["node_type_id"]
+        node_w[i, :n] = s["node_w"]
+        node_h[i, :n] = s["node_h"]
+        node_movable[i, :n] = s["node_movable"]
+        node_state[i, :n] = s["node_state"]
+        node_mask[i, :n] = s["node_mask"]
+        if m:
+            pad_feat[i, :m] = s["pad_feat"]
+            pad_mask[i, :m] = s["pad_mask"]
+        if k:
+            net_feat[i, :k] = s["net_feat"]
+            net_mask[i, :k] = s["net_mask"]
+        fine[i] = s["spatial_fine"]
+        coarse[i] = s["spatial_coarse"]
+        board[i] = s["board"]
+        y[i] = s["y"]
+        meta.append(s["meta"])
+        if has_g:
+            if n and k:
+                g[i, :n, :k] = s["g"]
+        else:
+            g_vgae[i] = s["g_vgae"]
+    out = {
+        "node_type_id": torch.from_numpy(node_type_id),
+        "node_w": torch.from_numpy(node_w),
+        "node_h": torch.from_numpy(node_h),
+        "node_movable": torch.from_numpy(node_movable),
+        "node_state": torch.from_numpy(node_state),
+        "node_mask": torch.from_numpy(node_mask),
+        "pad_feat": torch.from_numpy(pad_feat),
+        "pad_mask": torch.from_numpy(pad_mask),
+        "net_feat": torch.from_numpy(net_feat),
+        "net_mask": torch.from_numpy(net_mask),
+        "spatial_fine": torch.from_numpy(fine),
+        "spatial_coarse": torch.from_numpy(coarse),
+        "board": torch.from_numpy(board),
+        "y": torch.from_numpy(y),
+        "_meta": meta,
+    }
+    if has_g:
+        out["g"] = torch.from_numpy(g)
+    else:
+        out["g_vgae"] = torch.from_numpy(g_vgae)
+    return out
+
+
 def _stack_samples(samples: List[Dict[str, Any]], cfg: Dict[str, Any]) -> Dict[str, Any]:
-    return _padded_stack_raw(samples) if cfg.get("backbone") == "raw_x" else _padded_stack(samples)
+    backbone = cfg.get("backbone", "multi")
+    if backbone == "field":
+        return _padded_stack_field(samples, cfg)
+    return _padded_stack_raw(samples) if backbone == "raw_x" else _padded_stack(samples)
 
 
 class TrainBatches(IterableDataset):
@@ -1435,7 +1623,9 @@ def _write_readme(out: str, cfg: Dict[str, Any], results: Dict[str, Any]) -> Non
         "",
         "## 配置摘要",
         "",
-        f"- backbone: `{cfg.get('backbone', 'multi')}`；graph_branch: `{cfg['graph_branch']}` (graph_dim={cfg['graph_dim']}, ckpt={cfg.get('graph_ckpt')})",
+        f"- backbone: `{cfg.get('backbone', 'multi')}`；g_encoder={cfg.get('g_encoder')}；"
+        f"field_mode={cfg.get('field_mode')}；zero_fields={cfg.get('zero_fields')}；"
+        f"graph_branch: `{cfg['graph_branch']}` (graph_dim={cfg['graph_dim']}, ckpt={cfg.get('graph_ckpt')})",
         f"- sampling: `{cfg['sampling']}`（正负同进度 m/N；matched_progress 下正样本随机保留 m 个，负样本为负轨迹前缀 m 步）",
         f"- train boards: {results['n_train_boards']}；val: {results['n_val_boards']}；test: {results['n_test_boards']}",
         f"- per board per epoch: 1 正 + 1 负；batch={cfg['batch_size']}；epochs={cfg['epochs']}；patience={cfg['patience']}",
@@ -1457,8 +1647,8 @@ def _write_readme(out: str, cfg: Dict[str, Any], results: Dict[str, Any]) -> Non
         f"progress_only_auc={results['test_metrics']['progress_only_auc']:.4f}, "
         f"per_progress_macro_auc={results['test_metrics']['per_progress_macro_auc']:.4f}",
         "",
-        "注意：正负样本成对同 k、同集合 S（paired control），progress 本身不携带标签信息；"
-        "per-progress 指标用于检查模型不是靠进度/组成走捷径。",
+        "注意：正负样本同进度 m/N（matched_progress：正=随机保留 m 个专家件，负=负轨迹前缀 m 步）；"
+        "progress 本身不携带标签信息；per-progress 指标用于检查模型不是靠进度走捷径。",
         "",
     ]
     with open(os.path.join(out, "README.md"), "w", encoding="utf-8") as fh:
@@ -1474,14 +1664,21 @@ def main() -> int:
     ap.add_argument("--traj-dir", default=os.path.join("result", "trajectories_full"))
     ap.add_argument("--split-file", default=os.path.join("result", "splits_full.json"))
     ap.add_argument("--out", default=os.path.join("runs", "downstream_v1"))
-    ap.add_argument("--backbone", choices=["multi", "raw_x"], default="multi",
-                    help="multi=多分支特征模型(+--graph-branch)；raw_x=原始 x 全字段 flatten 线性基线")
+    ap.add_argument("--backbone", choices=["field", "multi", "raw_x"], default="field",
+                    help="field=标准预处理+字段encoder(128)+统一MLP头（新标准）；multi/raw_x 为旧版兼容")
+    ap.add_argument("--g-encoder", choices=["baseline", "vgae"], default="baseline",
+                    help="field backbone 的 G 字段 encoder：baseline=行/列MLP；vgae=固定128维VGAE z_g")
+    ap.add_argument("--field-mode", choices=["all", "g_only"], default="all",
+                    help="all=全部字段（G+剩余x）；g_only=仅 G 字段输出，其余字段占位置零")
+    ap.add_argument("--zero-fields", nargs="*", default=None,
+                    choices=["node", "pad", "net", "g", "spatial", "board"],
+                    help="额外整段置零消融的字段（保持分类器输入维度不变）")
     ap.add_argument("--raw-n-slots", type=int, default=1024)
     ap.add_argument("--raw-m-slots", type=int, default=4096)
     ap.add_argument("--raw-k-slots", type=int, default=512)
     ap.add_argument("--graph-branch", choices=["none", "vaeg", "moco", "pca"], default="vaeg")
     ap.add_argument("--graph-ckpt", default=None,
-                    help="vaeg 默认 result/vgae_g/model.pt；moco 默认 result/moco_g_enhanced/model.pt")
+                    help="field+g_encoder=vgae 默认 result/vgae_g_global/model.pt；multi 旧版沿用 result/vgae_g/model.pt")
     ap.add_argument("--sampling", choices=["matched_progress", "paired_prefix", "random_subset"],
                     default="matched_progress")
     ap.add_argument("--device", default="cpu")
@@ -1530,7 +1727,18 @@ def main() -> int:
     os.makedirs(out, exist_ok=True)
 
     backbone = args.backbone
-    if backbone == "raw_x":
+    if backbone == "field":
+        graph_branch = "none"
+        graph_dim = 0
+        graph_ckpt = None
+        if args.g_encoder == "vgae":
+            graph_ckpt = args.graph_ckpt or os.path.join("result", "vgae_g_global", "model.pt")
+            graph_ckpt = os.path.abspath(graph_ckpt)
+            if not os.path.isfile(graph_ckpt):
+                print(f"g_encoder=vgae 需要 VGAE checkpoint：{graph_ckpt}")
+                return 2
+            graph_dim = 128
+    elif backbone == "raw_x":
         graph_branch = "none"
         graph_ckpt = None
         graph_dim = 0
@@ -1568,6 +1776,8 @@ def main() -> int:
     cfg: Dict[str, Any] = {
         "x_dir": x_dir, "traj_dir": traj_dir, "split_file": split_file,
         "backbone": backbone,
+        "g_encoder": args.g_encoder, "field_mode": args.field_mode,
+        "zero_fields": sorted(set(args.zero_fields or [])),
         "raw_n_slots": int(args.raw_n_slots), "raw_m_slots": int(args.raw_m_slots),
         "raw_k_slots": int(args.raw_k_slots),
         "graph_branch": graph_branch, "graph_ckpt": graph_ckpt, "graph_dim": graph_dim,
@@ -1595,6 +1805,19 @@ def main() -> int:
                      "raw_slots": {"N": int(args.raw_n_slots), "M": int(args.raw_m_slots),
                                    "K": int(args.raw_k_slots)},
                      "description": "flatten raw x fields -> logistic linear classifier (no pooling/CNN/G encoder)"}
+    elif backbone == "field":
+        model_cfg = {
+            "backbone": "field", "g_encoder": args.g_encoder,
+            "field_mode": args.field_mode,
+            "zero_fields": sorted(set(args.zero_fields or [])),
+            "field_dim": 128,
+            "field_encoders": ["node", "pad", "net", "g", "spatial"],
+            "direct_fields": {"board": 2},
+            "g_baseline": "masked row/col linear(32)+mean/max pool ->128",
+            "g_vgae": "Global fixed z_g 128 (replaces G field output)",
+            "head": "MLP((5*128+2=642)->128->64->1), dropout0.1, 1 logit BCE",
+            "no_expert_net": True,
+        }
     else:
         model_cfg = {"backbone": "multi", "node_dim": node_dim,
                      "graph_dim": graph_dim, "graph_branch": graph_branch,
@@ -1605,6 +1828,8 @@ def main() -> int:
     config.update({
         "x_dir": x_dir, "traj_dir": traj_dir, "split_file": split_file,
         "out": out, "backbone": backbone, "graph_branch": graph_branch,
+        "g_encoder": args.g_encoder, "field_mode": args.field_mode,
+        "zero_fields": sorted(set(args.zero_fields or [])),
         "graph_ckpt": graph_ckpt, "graph_dim": graph_dim,
         "model": model_cfg,
         "split_counts": {g: len(v) for g, v in groups.items()},
@@ -1629,11 +1854,19 @@ def main() -> int:
     if backbone == "raw_x":
         model = RawXLinear(int(args.raw_n_slots), int(args.raw_m_slots),
                            int(args.raw_k_slots)).to(device)
+    elif backbone == "field":
+        from utils.field_downstream_model import FieldBaselineModel
+        model = FieldBaselineModel(
+            g_encoder=args.g_encoder, field_mode=args.field_mode,
+            zero_fields=args.zero_fields or [],
+            n_slots=int(args.raw_n_slots), m_slots=int(args.raw_m_slots),
+            k_slots=int(args.raw_k_slots), field_dim=128).to(device)
     else:
         model = DownstreamModel(node_dim).to(device)
     n_params = int(sum(p.numel() for p in model.parameters()))
-    print(f"device={device} backbone={backbone} graph_branch={graph_branch} "
-          f"graph_dim={graph_dim} node_dim={node_dim} params={n_params} sampling={args.sampling}")
+    print(f"device={device} backbone={backbone} g_encoder={args.g_encoder} "
+          f"field_mode={args.field_mode} graph_branch={graph_branch} graph_dim={graph_dim} "
+          f"node_dim={node_dim} params={n_params} sampling={args.sampling}")
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     # 日志双写
@@ -1820,7 +2053,10 @@ def main() -> int:
                 "wait", "train_s", "val_s"])
     _write_json(os.path.join(out, "train", "history.json"), history)
     torch.save({"state_dict": model.state_dict(),
-                "config": {"backbone": backbone, "node_dim": node_dim, "graph_dim": graph_dim,
+                "config": {"backbone": backbone, "g_encoder": args.g_encoder,
+                           "field_mode": args.field_mode,
+                           "zero_fields": sorted(set(args.zero_fields or [])),
+                           "node_dim": node_dim, "graph_dim": graph_dim,
                            "graph_branch": graph_branch,
                            "raw_slots": {"N": int(args.raw_n_slots), "M": int(args.raw_m_slots),
                                          "K": int(args.raw_k_slots)}},

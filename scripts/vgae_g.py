@@ -38,11 +38,32 @@ def node_features(z) -> np.ndarray:
 
 
 def net_features(z) -> np.ndarray:
-    k = int(z["net_mask"].sum())
-    a = z["net_array"][:k].astype(np.float32)
+    """net 静态特征 3 维：log1p(net_total pads), log1p(G degree), 0。
+
+    不使用 raw x 的 `net_array`（专家最终布局的 net bbox），避免专家几何泄漏。
+    """
+    k = int(z["net_mask"].sum()) if "net_mask" in z.files else \
+        int(max(0, len(z["G_net_ptr"]) - 1))
     if k == 0:
         return np.zeros((0, 3), dtype=np.float32)
-    return np.stack([np.log1p(a[:, 0]), a[:, 1], a[:, 2]], axis=1)
+    n = int(z["node_mask"].sum()) if "node_mask" in z.files else int(len(z["node_type_id"]))
+    if "G" in z.files and getattr(z["G"], "size", 0) > 0:
+        G = np.asarray(z["G"], dtype=np.bool_)[:n, :k]
+    else:
+        ptr = np.asarray(z["G_net_ptr"], dtype=np.int64)
+        comp = np.asarray(z["G_component_ids"], dtype=np.int64)
+        G = np.zeros((n, k), dtype=np.bool_)
+        if len(comp):
+            cols = np.repeat(np.arange(k, dtype=np.int64), np.diff(ptr))
+            G[comp, cols] = True
+    pad_net = np.asarray(z["pad_net_id"], dtype=np.int64)
+    if "pad_mask" in z.files:
+        pad_net = pad_net[np.asarray(z["pad_mask"], dtype=np.bool_)]
+    pad_net = pad_net[(pad_net >= 0) & (pad_net < k)]
+    total = np.bincount(pad_net, minlength=k).astype(np.float32)
+    deg = G.sum(axis=0).astype(np.float32)
+    return np.stack([np.log1p(total), np.log1p(deg),
+                     np.zeros((k,), dtype=np.float32)], axis=1).astype(np.float32)
 
 
 def load_records(paths: List[str]) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
