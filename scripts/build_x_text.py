@@ -19,6 +19,8 @@
   均按本地 KiCad 10 实测口径实现；对拍脚本：`scripts/compare_x.py`。
 - 不支持 pcbnew 的“字体/3D/铜皮”等其它字段（x 也不需要）；只解析 x 用到的几何。
 - 支持 footprint 内嵌 Edge.Cuts 随 footprint 的 raw 角度变换（与 KiCad 板框一致）。
+- 源目录兼容板名映射：超长板名（归档目录为 前48字符 + "_" + md5(原名)[:8]），
+  同目录多份 .kicad_pcb 时优先 `_fixed.kicad_pcb`，避免选到缺板框的 `-unrou.kicad_pcb`。
 - custom pad 用 `(primitives ...)` 点集按 pad 相对角度旋转后求 bbox；非填充图元 width=0 按默认
   0.1mm 线宽外扩 0.05。
 
@@ -31,6 +33,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -665,10 +668,51 @@ def parse_model_text(src_path: str, board: str) -> Tuple[pm.PcbModel, List[bool]
 # ===================== 单板 / 目录 =====================
 
 
+def _archive_dir_name(name: str) -> str:
+    """实际数据归档对超长板名的改名规则：前 48 字符 + "_" + md5(原名)[:8]。"""
+    if len(name) <= 48:
+        return name
+    return name[:48] + "_" + hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
+
+
+def _pick_pcb_in_dir(d: str) -> Optional[str]:
+    names = [n for n in sorted(os.listdir(d))
+             if n.endswith(".kicad_pcb") and not n.endswith("best_layout.kicad_pcb")]
+    if not names:
+        return None
+    base = os.path.basename(d)
+    # 同目录存在多份 .kicad_pcb 时：优先 _fixed.kicad_pcb（修复版，含顶层板框），
+    # 其次 <dir>.kicad_pcb，再退而求其次排除 -unrou。
+    fixed = [n for n in names if n.endswith("_fixed.kicad_pcb")]
+    if fixed:
+        exact = base + "_fixed.kicad_pcb"
+        return os.path.join(d, exact if exact in fixed else fixed[0])
+    exact = base + ".kicad_pcb"
+    if exact in names:
+        return os.path.join(d, exact)
+    good = [n for n in names if "-unrou" not in n.lower()]
+    return os.path.join(d, good[0] if good else names[0])
+
+
+def _source_of_board(board: str, src: str) -> Optional[str]:
+    """按 split/输出板名找源 .kicad_pcb；兼容归档目录名截断+md5 后缀。"""
+    seen = set()
+    for dn in (board, _archive_dir_name(board)):
+        if dn in seen:
+            continue
+        seen.add(dn)
+        d = os.path.join(src, dn)
+        if os.path.isdir(d):
+            p = _pick_pcb_in_dir(d)
+            if p:
+                return p
+    return None
+
+
 def _boards_of(src: str) -> List[str]:
     return sorted(
         d for d in os.listdir(src)
-        if os.path.isdir(os.path.join(src, d)) and mc.source_of(d, src)
+        if os.path.isdir(os.path.join(src, d)) and _pick_pcb_in_dir(os.path.join(src, d))
     )
 
 
@@ -681,7 +725,7 @@ def _entry_of(path: str, board: str) -> Dict[str, Any]:
 
 def _process_one(src: str, board: str, out: str, overwrite: bool,
                  density_max: Optional[float]) -> Dict[str, Any]:
-    src_path = mc.source_of(board, src)
+    src_path = _source_of_board(board, src)
     if not src_path:
         raise FileNotFoundError(f"找不到板 {board} 的 .kicad_pcb")
     dst = os.path.join(out, "boards", f"{board}.npz")
@@ -768,14 +812,16 @@ def main() -> int:
         print(f"\n检查 {len(files)}，失败 {bad}")
         return 1 if bad else 0
 
-    boards = args.boards if args.boards else _boards_of(src)
-    if args.split_file:
-        want = _split_board_names(args.split_file)
-        have = set(boards)
-        missing = sorted(want - have)
-        boards = [b for b in boards if b in want]
+    if args.boards:
+        boards = list(args.boards)
+    elif args.split_file:
+        want = sorted(_split_board_names(args.split_file))
+        boards = [b for b in want if _source_of_board(b, src)]
+        missing = [b for b in want if not _source_of_board(b, src)]
         print(f"split 过滤：清单 {len(want)} 块｜源里匹配 {len(boards)} 块｜缺失 {len(missing)} 块"
               + (f"（例：{missing[:3]}）" if missing else ""))
+    else:
+        boards = _boards_of(src)
     if args.limit:
         boards = boards[:args.limit]
     if not boards:

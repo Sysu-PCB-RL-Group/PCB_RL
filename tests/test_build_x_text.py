@@ -135,6 +135,24 @@ def test_parse_model_text_and_build_x_arrays(tmp_path):
     assert arrays["spatial_fine"].shape == (3, 200, 200)
 
 
+def test_archive_dir_hash_and_fixed_preference(tmp_path):
+    full = "041215yzz-dan-pian-ji-ji-yu-gd32-de-jian-yi-shu-zi-shi-bo-qi-xiang-mu-6281630d"
+    dn = bxt._archive_dir_name(full)
+    assert dn == "041215yzz-dan-pian-ji-ji-yu-gd32-de-jian-yi-shu-_b0da8ad7"
+    src = tmp_path / "src"
+    d = src / dn
+    d.mkdir(parents=True)
+    # 同目录两份 pcb：fixed 有顶层 Edge.Cuts，unrou 没有 -> 必须优先 fixed
+    (d / f"{dn}_fixed.kicad_pcb").write_text(SYNTH, encoding="utf-8")
+    no_outline = "\n".join(l for l in SYNTH.splitlines() if "gr_rect" not in l
+                           and "start 0 0" not in l and "end 50 40" not in l)
+    # 用合法但无顶层 Edge.Cuts 的最小文件
+    (d / f"{dn}-unrou.kicad_pcb").write_text("(kicad_pcb (version 20260206))", encoding="utf-8")
+    picked = bxt._source_of_board(full, str(src))
+    assert picked is not None and picked.endswith("_fixed.kicad_pcb")
+    assert bxt._source_of_board("不存在的板", str(src)) is None
+
+
 def test_compare_script_roundtrip(tmp_path):
     # 冒烟：build_x_text -> npz -> compare_x 自身应完全一致
     src = _write(tmp_path, SYNTH)
