@@ -1812,6 +1812,7 @@ def main() -> int:
             "zero_fields": sorted(set(args.zero_fields or [])),
             "field_dim": 128,
             "field_encoders": ["node", "pad", "net", "g", "spatial"],
+            "node_input": "type_emb8 + slot_emb8(独立实例身份) + w/h/movable + node_state9 = 28/node",
             "direct_fields": {"board": 2},
             "g_baseline": "masked row/col linear(32)+mean/max pool ->128",
             "g_vgae": "Global fixed z_g 128 (replaces G field output)",

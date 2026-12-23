@@ -17,7 +17,7 @@ for _p in (ROOT, SCRIPTS):
         sys.path.insert(0, _p)
 
 from utils.field_downstream_model import (  # noqa: E402
-    FIELD_DIM, FIELD_NAMES, FieldBaselineModel)
+    FIELD_DIM, FIELD_NAMES, FieldBaselineModel, NodeFieldEncoder)
 from utils.vgae_global_model import (  # noqa: E402
     GlobalBipartiteVGAE, kl_gaussian)
 import vgae_g_global as vg  # noqa: E402
@@ -130,6 +130,45 @@ def test_field_vgae_g_encoder_interface():
         bad = {k: v for k, v in b.items() if k != "g_vgae"}
         with pytest.raises(KeyError):
             m(bad)
+
+
+def test_node_type_embedding_and_slot_identity():
+    """离散 node_type_id 用 embedding；节点实例用独立 slot embedding + 内部拼接。"""
+    torch.manual_seed(0)
+    enc = NodeFieldEncoder(out_dim=128, n_slots=16, type_dim=8, slot_dim=8)
+    enc.eval()
+    assert enc.input_dim == 28
+    assert tuple(enc.type_emb.weight.shape) == (45, 8)
+    assert tuple(enc.slot_emb.weight.shape) == (16, 8)
+
+    def base():
+        b = _field_batch(B=1, N=2, M=2, K=1, seed=9)
+        b["node_type_id"] = torch.tensor([[5, 5]], dtype=torch.long)
+        b["node_w"] = torch.full((1, 2), 0.02)
+        b["node_h"] = torch.full((1, 2), 0.04)
+        b["node_movable"] = torch.ones((1, 2))
+        ns = torch.zeros((1, 2, 9))
+        ns[0, 0, 0], ns[0, 0, 1], ns[0, 0, 2] = 1.0, 0.1, 0.2
+        ns[0, 1, 0], ns[0, 1, 1], ns[0, 1, 2] = 1.0, 0.7, 0.8
+        b["node_state"] = ns
+        return b
+
+    b = base()
+    with torch.no_grad():
+        o = enc(b)
+        # 类型 embedding 生效：相同属性/状态，只改离散 type id → 输出变化
+        bt = base()
+        bt["node_type_id"] = torch.tensor([[17, 5]], dtype=torch.long)
+        ot = enc(bt)
+        assert not torch.allclose(o, ot)
+        # slot/实例身份生效：两个同类型同尺寸元件互换状态 → 输出变化（旧 one-hot+pooling 会不变）
+        bs = base()
+        bs["node_state"] = b["node_state"][:, [1, 0], :]
+        os_ = enc(bs)
+        assert not torch.allclose(o, os_)
+        # slot table 真参与计算（置零后互换不再改变输出）
+        enc.slot_emb.weight.data.zero_()
+        assert torch.allclose(enc(base()), enc(bs), atol=1e-6)
 
 
 def test_field_g_encoder_k0_and_masked_empty():

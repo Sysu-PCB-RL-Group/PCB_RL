@@ -9,11 +9,12 @@
 - 消融：把对应字段的编码输出整段置零（占位保留，分类器输入维度不变）；
 - G 字段：baseline 用 masked 行/列 MLP + pooling → 128；后续 VGAE/AE/... 直接
   替换为同维 128 的 G 字段输出（`g_encoder="vgae"` 时模型消费外部 g_vgae）。
+- node 字段：离散 node_type_id 用 embedding(8)，节点实例槽位用独立 slot_emb(8)，
+  二者均并入 node encoder 内部输入（28 维/node），不单独做字段。
 """
 from __future__ import annotations
 
-import math
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -41,20 +42,44 @@ def _masked_mean_max(h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
 
 
 class NodeFieldEncoder(nn.Module):
-    """component 字段：onehot(type45)+w+h+movable+node_state(9) = 57 → 128。"""
+    """component 字段：type embedding(8) + 独立 slot 身份 embedding(8)
+    + w/h/movable(3) + node_state(9) = 28 维/node → 共享 MLP(64→64) → masked mean+max → 128。
 
-    def __init__(self, out_dim: int = FIELD_DIM):
+    - 离散 int `node_type_id` 用可学习 embedding（45×8），不把类别编号当连续数；
+    - 节点实例/槽位身份用**独立**的 `slot_emb` 表（N_slots×8，按 x 内 canonical 顺序 0..N-1），
+      在 node encoder 内部与属性/状态拼接，而不是另做一个板级字段（这样能表达“哪个
+      slot 处于什么状态”，同类元件互换状态时输出会变化）；
+    - padding 槽位靠 node_mask 屏蔽。
+    """
+
+    def __init__(self, out_dim: int = FIELD_DIM, n_slots: int = 1024,
+                 type_dim: int = 8, slot_dim: int = 8):
         super().__init__()
+        self.n_slots = int(n_slots)
+        self.type_dim = int(type_dim)
+        self.slot_dim = int(slot_dim)
+        self.input_dim = self.type_dim + self.slot_dim + 3 + 9   # 28
+        self.type_emb = nn.Embedding(TYPE_N, self.type_dim)
+        nn.init.normal_(self.type_emb.weight, mean=0.0, std=0.02)
+        self.slot_emb = nn.Embedding(self.n_slots, self.slot_dim)
+        nn.init.normal_(self.slot_emb.weight, mean=0.0, std=0.02)
         self.mlp = nn.Sequential(
-            nn.Linear(TYPE_N + 3 + 9, 64), nn.ReLU(), nn.Linear(64, 64))
+            nn.Linear(self.input_dim, 64), nn.ReLU(), nn.Linear(64, 64))
         # mean(64)+max(64) = 128；若 out_dim != 128 再投影
         self.proj = nn.Identity() if out_dim == 128 else nn.Linear(128, out_dim)
 
     def forward(self, b: Dict[str, Any]) -> torch.Tensor:
-        t = b["node_type_id"].long().clamp(0, TYPE_N - 1)
-        oh = F.one_hot(t, num_classes=TYPE_N).to(b["node_w"].dtype)
+        nt = b["node_type_id"].long()
+        B, N = nt.shape
+        if N > self.n_slots:
+            raise ValueError(f"node 数 {N} 超出 slot_emb 槽位 {self.n_slots}")
+        t = nt.clamp(0, TYPE_N - 1)
+        te = self.type_emb(t)                                  # (B,N,type_dim)
+        slot_idx = torch.arange(N, device=nt.device, dtype=torch.long)
+        se = self.slot_emb(slot_idx).unsqueeze(0).expand(B, -1, -1)  # (B,N,slot_dim)
         x = torch.cat([
-            oh,
+            te,
+            se,
             b["node_w"].unsqueeze(-1),
             b["node_h"].unsqueeze(-1),
             b["node_movable"].unsqueeze(-1),
@@ -178,7 +203,7 @@ class FieldBaselineModel(nn.Module):
         self.n_slots = int(n_slots)
         self.m_slots = int(m_slots)
         self.k_slots = int(k_slots)
-        self.enc_node = NodeFieldEncoder(self.field_dim)
+        self.enc_node = NodeFieldEncoder(self.field_dim, n_slots=self.n_slots)
         self.enc_pad = PadFieldEncoder(self.field_dim)
         self.enc_net = NetFieldEncoder(self.field_dim)
         self.enc_g = (GFieldBaselineEncoder(self.n_slots, self.k_slots, self.field_dim)
