@@ -307,8 +307,8 @@ def test_trajectory_actions_follow_comp_order_not_index(tmp_path):
     assert rb[2] == 0 and rb[0] == 1
 
 
-def test_matched_progress_positive_random_and_negative_prefix(tmp_path):
-    """回归：正=随机保留 k 个专家件（随机剔除 N-k）；负=负轨迹前 k 步；进度同 k/N。"""
+def test_matched_progress_pos_and_neg_share_trajectory_prefix(tmp_path):
+    """回归：正负同进度且同放置集合 S = 负轨迹前缀；正=专家位姿，负=负轨迹位姿。"""
     order = (2, 0, 3, 1)
     step_x = np.asarray([0.90, 0.15, 0.85, 0.35], dtype=np.float32)
     step_y = np.asarray([0.60, 0.60, 0.60, 0.12], dtype=np.float32)
@@ -323,9 +323,7 @@ def test_matched_progress_positive_random_and_negative_prefix(tmp_path):
     td._WS_KEY = None
     ws = td._ensure_worker(cfg)
     bd = ws.load_board("a")
-    order_arr = ws.order("a")
     comp_step, xs, ys, rs = ws.neg_step_poses("a")
-    seen_random = False
     k_pos_cnt, k_neg_cnt = {}, {}
     for epoch in range(1, 9):
         batches = list(td.TrainBatches(["a"], cfg, epoch=epoch, boards_per_batch=8))
@@ -336,29 +334,26 @@ def test_matched_progress_positive_random_and_negative_prefix(tmp_path):
             assert mp["k"] == mn["k"] and 1 <= mp["k"] <= 4
             assert mp["progress"] == pytest.approx(mn["progress"])
             assert mp["hash"] != mn["hash"]
-            kp, kn = mp["k"], mn["k"]
+            kp = mp["k"]
             k_pos_cnt[kp] = k_pos_cnt.get(kp, 0) + 1
-            k_neg_cnt[kn] = k_neg_cnt.get(kn, 0) + 1
+            k_neg_cnt[kp] = k_neg_cnt.get(kp, 0) + 1
             ns = b["node_in"][:, :, 48:57].numpy()   # graph_branch none: [static48, ns9]
             placed = ns[:, :, 0] > 0.5
-            # 负样本：恰好是轨迹前 k 步的节点（按 comp 顺序），位姿逐节点对齐
+            pos_idx = np.where(placed[0])[0]
             neg_idx = np.where(placed[1])[0]
-            assert set(neg_idx.tolist()) == set(comp_step[:kp].tolist())
+            # 关键修复：正负必须使用完全相同的放置集合 S = 轨迹前缀
+            assert set(pos_idx.tolist()) == set(neg_idx.tolist()) == set(comp_step[:kp].tolist())
+            # 负样本：轨迹前 k 步位姿
             for t in range(kp):
                 c = int(comp_step[t])
                 assert ns[1, c, 0] > 0.5
                 assert ns[1, c, 1] == pytest.approx(float(xs[t]), abs=1e-6)
                 assert ns[1, c, 2] == pytest.approx(float(ys[t]), abs=1e-6)
-            # 正样本：随机选 k 个，全部在专家位姿
-            pos_idx = np.where(placed[0])[0]
-            assert len(pos_idx) == kp and len(set(pos_idx.tolist())) == kp
+            # 正样本：同一 S 的专家位姿
             for c in pos_idx:
                 assert ns[0, c, 0] > 0.5
                 assert ns[0, c, 1] == pytest.approx(float(bd.expert_xy[c, 0]), abs=1e-6)
                 assert ns[0, c, 2] == pytest.approx(float(bd.expert_xy[c, 1]), abs=1e-6)
-            if set(pos_idx.tolist()) != set(neg_idx.tolist()):
-                seen_random = True
-    assert seen_random, "正样本应随机保留，不应永远等于轨迹前缀"
     assert k_pos_cnt == k_neg_cnt and len(k_pos_cnt) >= 2
 
 
@@ -378,8 +373,8 @@ def test_matched_progress_manifest_ambiguous_prefix_excluded(tmp_path):
     assert all(e["board"] == "a" for e in entries)
 
 
-def test_matched_progress_eval_batches_use_prefix_and_random_pos(tmp_path):
-    """EvalBatches 在 matched_progress 下：负=前缀 k 步，正=随机 k 元子集；同进度。"""
+def test_matched_progress_eval_batches_same_prefix_pos_neg(tmp_path):
+    """EvalBatches 在 matched_progress 下：正负同 S = 前缀 k 步；正=专家位姿，负=负轨迹位姿。"""
     order = np.asarray([2, 0, 3, 1], dtype=np.int64)
     step_xy = [(0.90, 0.60, 0), (0.15, 0.60, 1), (0.85, 0.60, 2), (0.35, 0.12, 3)]
     x_dir, traj_dir = _custom_order_traj(tmp_path, order=order, step_xy=step_xy)
@@ -397,25 +392,27 @@ def test_matched_progress_eval_batches_use_prefix_and_random_pos(tmp_path):
     bd = ws.load_board("a")
     comp_step, xs, ys, rs = ws.neg_step_poses("a")
     pos_exp = td._eval_placed(bd, ws.order("a"), manifest[0], cfg)
-    assert len(set(pos_exp.tolist())) == 3
-    # 确定性随机子集：多次调用一致 & 可不同于前缀 {2,0,3} 中的至少一个（此处用种子 7 校验）
-    pos_exp2 = td._eval_placed(bd, ws.order("a"), manifest[0], cfg)
-    assert np.array_equal(pos_exp, pos_exp2)
+    assert np.array_equal(pos_exp, comp_step[:3])
     batches = list(td.EvalBatches(manifest, cfg, batch_size=2))
     assert len(batches) == 1
     b = batches[0]
     ns = b["node_in"][:, :, 48:57].numpy()
     placed = ns[:, :, 0] > 0.5
-    assert int(placed[0].sum()) == 3 and set(np.where(placed[0])[0].tolist()) == set(pos_exp.tolist())
-    assert int(placed[1].sum()) == 3 and set(np.where(placed[1])[0].tolist()) == set(comp_step[:3].tolist())
+    pos_idx = np.where(placed[0])[0]
+    neg_idx = np.where(placed[1])[0]
+    assert set(pos_idx.tolist()) == set(neg_idx.tolist()) == set(comp_step[:3].tolist())
+    # 正=专家位姿；负=负轨迹前缀位姿
+    for c in pos_idx:
+        assert ns[0, c, 1] == pytest.approx(float(bd.expert_xy[c, 0]), abs=1e-6)
+        assert ns[0, c, 2] == pytest.approx(float(bd.expert_xy[c, 1]), abs=1e-6)
     for t in range(3):
         c = int(comp_step[t])
         assert ns[1, c, 1] == pytest.approx(float(xs[t]), abs=1e-6)
         assert ns[1, c, 2] == pytest.approx(float(ys[t]), abs=1e-6)
 
 
-def test_positive_random_removal_excludes_removed_dynamic_parts(tmp_path):
-    """正样本随机保留 placed=[0,2]：未保留元的 node_state/动态 pad/net 接口不参与当前布局。"""
+def test_rebuild_subset_excludes_removed_dynamic_parts(tmp_path):
+    """局部状态（placed=[0,2]）：未放置元的 node_state/动态 pad/net 接口不参与当前布局。"""
     x_dir, _ = _make_traj_dir(tmp_path, {"a": (
         np.asarray([0.1, 0.3, 0.5, 0.7], np.float32),
         np.full((4,), 0.2, np.float32), np.zeros((4,), np.int8))})

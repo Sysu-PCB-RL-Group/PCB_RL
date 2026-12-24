@@ -2,7 +2,7 @@
 """在**全部训练集**的当前采样状态上拟合 net_coverage 的全局 SVD/PCA (128 维)。
 
 - 样本来源：官方 split 的 train 板，按当前下游训练采样 `matched_progress`
-  （每板每 pair：正样本随机保留 m 个专家件，负样本为负轨迹前缀 m 步；同进度）；
+  （每板每 pair：正负同进度且同放置集合 S = 负轨迹前缀 m 步；正=专家位姿，负=负轨迹位姿）；
   默认 `--pairs-per-board 1` 即每个训练板 1 正 + 1 负（覆盖全部训练板）；
   可增加 pairs-per-board 覆盖更多随机进度。
 - 输入矩阵：每个状态取 `spatial_fine[:, 1]`（net_coverage），200×200 展平 40000 维；

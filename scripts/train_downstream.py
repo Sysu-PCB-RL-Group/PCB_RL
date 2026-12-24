@@ -6,17 +6,18 @@
     y = 0  否则；
     k = 0 空板（n_placed=0）排除，不参与训练/评测。
 
-样本（正负按布局进度配对，避免“进度/完整度”成为捷径）：
-    - 正样本：当前进度 m/N（已放置 m 个元件）—— 原始专家最终布局中**随机保留 m 个**
-      元件（等价于随机剔除 N-m 个及其动态 pad/net 接口），它们全部取专家最终位姿；
-    - 负样本：**DQN/负轨迹推理前缀**的前 m 个放置步（放置集合 = 轨迹顺序前 m 个元件，
-      位姿 = 对应步的轨迹位姿）；同一对正负样本进度都为 m/N；
+样本（正负**同进度 + 同放置集合 S** 配对，避免进度/元件组成 shortcut）：
+    - 正样本：当前进度 m/N，取**与负样本相同的轨迹顺序前缀**前 m 个元件 S = comp_step[:m]，
+      全部放在专家最终位姿（不再随机挖掉/随机保留子集；轨迹顺序可以是 DQN 推理顺序
+      或 random fallback 顺序）；
+    - 负样本：**DQN/负轨迹推理前缀**的前 m 个放置步（同一 S，位姿=对应步轨迹位姿）；
+      同一对正负样本进度、放置元件集合完全一致，只有位姿不同；
     - 轨迹动作数组 `dqn_actions.npz` 是按**放置步顺序**存储的（`comp[t]` 是第 t 步
       放置的节点索引），不是按节点索引存储；消费端必须通过 `comp` 对齐。
     - 采样模式（`--sampling`）：
-        * `matched_progress`（默认）：正样本随机保留 m 个；负样本 = 负轨迹前缀 m 步；
-        * `paired_prefix`（旧）：正负同 S = 轨迹顺序前 m 个；
-        * `random_subset`（旧）：正负同 S = 确定性随机 m 元子集；
+        * `matched_progress`（默认）：正负同 S = 负轨迹前缀 m 步；正=专家位姿，负=负轨迹位姿；
+        * `paired_prefix`（旧）：等价同 S 前缀（兼容保留）；
+        * `random_subset`（旧对照）：正负同 S = 确定性随机 m 元子集（随机保留 m 个，配对同 S）；
     - 若某负前缀偶然与专家全一致（expert-consistent），该 m 被排除/重采并记入证据，
       保证同一 x 不会同时带 y=0 与 y=1。
 
@@ -1054,7 +1055,8 @@ class TrainBatches(IterableDataset):
             nx_neg = ny_neg = nr_neg = None
             if sampling == "matched_progress":
                 # 负样本：DQN/补位轨迹前缀（前 k 步，同进度 k/N）
-                # 正样本：专家布局中**随机保留 k 个**元件（等价随机剔除 N-k 个，含其 pad/net 动态接口）
+                # 正样本：与负样本**同一个轨迹前缀 S**（同元件集合），仅位姿换成专家位姿
+                # （不再随机抽子集，避免“已放置元件大小/类型分布不同”的 shortcut）
                 comp_step, xs, ys, rs = ws.neg_step_poses(board)
                 for _attempt in range(8):
                     k = int(rng.integers(1, n + 1))
@@ -1066,7 +1068,7 @@ class TrainBatches(IterableDataset):
                 if not ok:
                     ws.ambiguous_skipped += 1
                     continue
-                placed_pos = rng.choice(n, size=k, replace=False).astype(np.int64)
+                placed_pos = placed_neg.astype(np.int64)
                 nx_pos = bd.expert_xy[placed_pos, 0]
                 ny_pos = bd.expert_xy[placed_pos, 1]
                 nr_pos = bd.expert_rot[placed_pos]
@@ -1093,9 +1095,9 @@ class TrainBatches(IterableDataset):
                 if not ok:
                     ws.ambiguous_skipped += 1
                     continue
-            # 正样本（随机保留 k 个，专家位姿）
+            # 正样本（与负样本同 S / 同进度，专家位姿）
             pos = ws.build_features(bd, placed_pos, nx_pos, ny_pos, nr_pos, 1, "expert")
-            # 负样本（负轨迹前缀 k 步 / 兼容旧的同 S 控制）
+            # 负样本（同 S 的负轨迹位姿）
             neg = ws.build_features(bd, placed_neg, nx_neg, ny_neg, nr_neg, 0, "negative")
             buf.extend([pos, neg])
             if len(buf) >= 2 * self.bpb:
@@ -1107,7 +1109,11 @@ class TrainBatches(IterableDataset):
 
 def _eval_placed(bd: BoardData, order: np.ndarray, entry: Dict[str, Any],
                  cfg: Dict[str, Any]) -> np.ndarray:
-    """正样本/旧模式的 placed 子集；matched_progress 正样本 = 随机保留 k 个（等价随机剔除 N-k）。"""
+    """正样本/旧模式的 placed 子集。
+
+    - matched_progress / paired_prefix：轨迹顺序前 k 个（与负轨迹前缀同 S，无 composition shortcut）；
+    - random_subset：确定性随机 k 元子集（正负同 S，作为随机保留对照）。
+    """
     k = int(entry["k"])
     n = int(bd.N)
     if k >= n:
@@ -1115,9 +1121,6 @@ def _eval_placed(bd: BoardData, order: np.ndarray, entry: Dict[str, Any],
     sampling = cfg["sampling"]
     if sampling == "random_subset":
         rng = np.random.default_rng(_seed_of(cfg["eval_seed"], "subset", entry["board"], k))
-        return rng.choice(n, size=k, replace=False).astype(np.int64)
-    if sampling == "matched_progress":
-        rng = np.random.default_rng(_seed_of(cfg["eval_seed"], "pos_subset", entry["board"], k))
         return rng.choice(n, size=k, replace=False).astype(np.int64)
     return order[:k]
 
@@ -1143,16 +1146,21 @@ class EvalBatches(IterableDataset):
             if len(order) != bd.N:
                 raise ValueError(f"{e['board']}: order 长度不符")
             k = int(e["k"])
-            if int(e["y"]) == 1:
+            if sampling == "matched_progress":
+                comp_step, xs, ys, rs = ws.neg_step_poses(e["board"])
+                placed = comp_step[:k]
+                if int(e["y"]) == 1:
+                    s = ws.build_features(bd, placed, bd.expert_xy[placed, 0],
+                                          bd.expert_xy[placed, 1], bd.expert_rot[placed],
+                                          1, e.get("source", "expert"), int(e["idx"]))
+                else:
+                    s = ws.build_features(bd, placed, xs[:k], ys[:k], rs[:k],
+                                          0, e.get("source", "negative"), int(e["idx"]))
+            elif int(e["y"]) == 1:
                 placed = _eval_placed(bd, order, e, self.cfg)
                 s = ws.build_features(bd, placed, bd.expert_xy[placed, 0],
                                       bd.expert_xy[placed, 1], bd.expert_rot[placed],
                                       1, e.get("source", "expert"), int(e["idx"]))
-            elif sampling == "matched_progress":
-                comp_step, xs, ys, rs = ws.neg_step_poses(e["board"])
-                placed = comp_step[:k]
-                s = ws.build_features(bd, placed, xs[:k], ys[:k], rs[:k],
-                                      0, e.get("source", "negative"), int(e["idx"]))
             else:
                 nx, ny, nrot = ws.neg_poses(e["board"])
                 placed = _eval_placed(bd, order, e, self.cfg)
@@ -1604,14 +1612,13 @@ def _save_sample_states(val_manifest: List[Dict[str, Any]], cfg: Dict[str, Any],
         order = ws.order(e["board"])
         k = int(e["k"])
         if cfg["sampling"] == "matched_progress":
+            comp_step, xs, ys_, rs = ws.neg_step_poses(e["board"])
+            placed = comp_step[:k]
             if int(e["y"]) == 1:
-                placed = _eval_placed(bd, order, e, cfg)
                 sx = bd.expert_xy[placed, 0]
                 sy = bd.expert_xy[placed, 1]
                 sr = bd.expert_rot[placed]
             else:
-                comp_step, xs, ys_, rs = ws.neg_step_poses(e["board"])
-                placed = comp_step[:k]
                 sx, sy, sr = xs[:k], ys_[:k], rs[:k]
         else:
             nx, ny, nrot = ws.neg_poses(e["board"])
@@ -1649,7 +1656,7 @@ def _write_readme(out: str, cfg: Dict[str, Any], results: Dict[str, Any]) -> Non
         f"cov_encoder={cfg.get('cov_encoder')} (ckpt={cfg.get('cov_ckpt')})；"
         f"field_mode={cfg.get('field_mode')}；zero_fields={cfg.get('zero_fields')}；"
         f"graph_branch: `{cfg['graph_branch']}` (graph_dim={cfg['graph_dim']}, ckpt={cfg.get('graph_ckpt')})",
-        f"- sampling: `{cfg['sampling']}`（正负同进度 m/N；matched_progress 下正样本随机保留 m 个，负样本为负轨迹前缀 m 步）",
+        f"- sampling: `{cfg['sampling']}`（matched_progress：正负同进度+同轨迹前缀 S，正=专家位姿，负=负轨迹位姿）",
         f"- train boards: {results['n_train_boards']}；val: {results['n_val_boards']}；test: {results['n_test_boards']}",
         f"- per board per epoch: 1 正 + 1 负；batch={cfg['batch_size']}；epochs={cfg['epochs']}；patience={cfg['patience']}",
         f"- device: `{cfg['device']}`；seed={cfg['seed']}；eval_seed={cfg['eval_seed']}",
@@ -1670,7 +1677,7 @@ def _write_readme(out: str, cfg: Dict[str, Any], results: Dict[str, Any]) -> Non
         f"progress_only_auc={results['test_metrics']['progress_only_auc']:.4f}, "
         f"per_progress_macro_auc={results['test_metrics']['per_progress_macro_auc']:.4f}",
         "",
-        "注意：正负样本同进度 m/N（matched_progress：正=随机保留 m 个专家件，负=负轨迹前缀 m 步）；"
+        "注意：正负样本同进度 m/N 且同放置集合 S（matched_progress：正=前缀 S 的专家位姿，负=同 S 的负轨迹位姿）；"
         "progress 本身不携带标签信息；per-progress 指标用于检查模型不是靠进度走捷径。",
         "",
     ]
