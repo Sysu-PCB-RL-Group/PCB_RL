@@ -199,8 +199,25 @@ class BoardData:
         if self.density_max < 1.0:
             self.density_max = 1.0
         self.node_type = np.asarray(r["node_type_id"], dtype=np.int64)
-        self.node_w = np.asarray(r["node_w_norm"], dtype=np.float32)
-        self.node_h = np.asarray(r["node_h_norm"], dtype=np.float32)
+        # schema v2：显式 component_id（本地稠密 0..N-1）+ node_w_mm/node_h_mm（固有 mm）
+        # 旧数据回退：隐式行号 + node_w_norm/node_h_norm；下游归一化尺寸统一用 node_w/node_h
+        if "component_id" in r:
+            cid = np.asarray(r["component_id"], dtype=np.int64)
+            if cid.shape != (self.N,) or not np.array_equal(cid, np.arange(self.N, dtype=np.int64)):
+                raise ValueError(f"{name}: component_id 必须是 0..{self.N - 1} 的显式本地稠密 id")
+            self.component_id = cid
+        else:
+            self.component_id = np.arange(self.N, dtype=np.int64)
+        if "node_w_mm" in r and "node_h_mm" in r:
+            self.node_w_mm = np.asarray(r["node_w_mm"], dtype=np.float32)
+            self.node_h_mm = np.asarray(r["node_h_mm"], dtype=np.float32)
+            self.node_w = (self.node_w_mm / max(self.L, 1e-9)).astype(np.float32)
+            self.node_h = (self.node_h_mm / max(self.H, 1e-9)).astype(np.float32)
+        else:
+            self.node_w = np.asarray(r["node_w_norm"], dtype=np.float32)
+            self.node_h = np.asarray(r["node_h_norm"], dtype=np.float32)
+            self.node_w_mm = (self.node_w * self.L).astype(np.float32)
+            self.node_h_mm = (self.node_h * self.H).astype(np.float32)
         self.node_movable = np.asarray(r["node_is_movable"], dtype=np.bool_)
         self.expert_ns = np.asarray(r["node_state"], dtype=np.float32)
         self.expert_xy = self.expert_ns[:, 1:3].astype(np.float64)

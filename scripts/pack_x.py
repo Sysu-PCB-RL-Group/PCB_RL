@@ -22,7 +22,7 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PACK_VERSION = 1
+PACK_VERSION = 2
 DEFAULT_N = 512
 DEFAULT_M = 2304
 DEFAULT_K = 320
@@ -30,18 +30,37 @@ DEFAULT_K = 320
 
 def pack_one(src: str, dst: str, *, n_slots: int, m_slots: int, k_slots: int) -> Dict[str, Any]:
     with np.load(src, allow_pickle=False) as z:
-        need = {"node_type_id", "node_w_norm", "node_h_norm", "node_is_movable",
+        files = set(z.files)
+        need = {"node_type_id", "node_is_movable",
                 "node_state", "pad_com_id", "pad_net_id", "pad_x", "pad_y",
                 "pad_w", "pad_h", "pad_layer_relation", "net_array",
                 "G_net_ptr", "G_component_ids", "spatial_fine", "spatial_coarse",
                 "board", "meta", "component_pad_ptr", "component_pad_ids"}
-        missing = sorted(need - set(z.files))
+        missing = sorted(need - files)
         if missing:
             raise ValueError(f"{os.path.basename(src)}: 缺字段 {missing}")
+        has_new = {"component_id", "node_w_mm", "node_h_mm"} <= files
+        has_old = {"node_w_norm", "node_h_norm"} <= files
+        if not (has_new or has_old):
+            raise ValueError(f"{os.path.basename(src)}: 缺 node 尺寸字段（需 node_w_mm/h_mm 或旧 node_w_norm/h_norm）")
 
         N = int(len(z["node_type_id"]))
         M = int(len(z["pad_com_id"]))
         K = int(max(0, len(z["G_net_ptr"]) - 1))
+        Lb, Hb = float(z["board"][0]), float(z["board"][1])
+        if has_new:
+            comp_id = np.asarray(z["component_id"], dtype=np.int32)[:N]
+            node_w_mm_in = np.asarray(z["node_w_mm"], dtype=np.float32)[:N]
+            node_h_mm_in = np.asarray(z["node_h_mm"], dtype=np.float32)[:N]
+            node_w_norm_in = node_w_mm_in / max(Lb, 1e-9)
+            node_h_norm_in = node_h_mm_in / max(Hb, 1e-9)
+        else:
+            comp_id = np.arange(N, dtype=np.int32)
+            node_w_norm_in = np.asarray(z["node_w_norm"], dtype=np.float32)[:N]
+            node_h_norm_in = np.asarray(z["node_h_norm"], dtype=np.float32)[:N]
+            node_w_mm_in = node_w_norm_in * Lb
+            node_h_mm_in = node_h_norm_in * Hb
+
         if N > n_slots or M > m_slots or K > k_slots:
             raise ValueError(f"{os.path.basename(src)}: 超出槽位 N={N}/{n_slots} M={M}/{m_slots} K={K}/{k_slots}")
 
@@ -52,12 +71,19 @@ def pack_one(src: str, dst: str, *, n_slots: int, m_slots: int, k_slots: int) ->
         net_mask = np.zeros((k_slots,), dtype=np.bool_)
         net_mask[:K] = True
 
+        comp_ids_slot = np.full((n_slots,), -1, dtype=np.int32)
+        comp_ids_slot[:N] = comp_id
         node_type = np.full((n_slots,), -1, dtype=np.int16)
         node_type[:N] = z["node_type_id"]
+        node_w_mm = np.zeros((n_slots,), dtype=np.float32)
+        node_w_mm[:N] = node_w_mm_in
+        node_h_mm = np.zeros((n_slots,), dtype=np.float32)
+        node_h_mm[:N] = node_h_mm_in
+        # 兼容旧 packed 消费者（VGAE/旧脚本）：board 归一化后的毫米尺寸
         node_w = np.zeros((n_slots,), dtype=np.float32)
-        node_w[:N] = z["node_w_norm"]
+        node_w[:N] = node_w_norm_in
         node_h = np.zeros((n_slots,), dtype=np.float32)
-        node_h[:N] = z["node_h_norm"]
+        node_h[:N] = node_h_norm_in
         node_movable = np.zeros((n_slots,), dtype=np.bool_)
         node_movable[:N] = z["node_is_movable"]
         node_state = np.zeros((n_slots, 9), dtype=np.float32)
@@ -100,8 +126,11 @@ def pack_one(src: str, dst: str, *, n_slots: int, m_slots: int, k_slots: int) ->
                 G[ids, k] = True
 
         arrays = {
+            "component_id": comp_ids_slot,
             "node_type_id": node_type,
-            "node_w_norm": node_w,
+            "node_w_mm": node_w_mm,
+            "node_h_mm": node_h_mm,
+            "node_w_norm": node_w,      # 兼容旧 packed 读者（派生自 mm/board）
             "node_h_norm": node_h,
             "node_is_movable": node_movable,
             "node_state": node_state,
@@ -138,21 +167,24 @@ def pack_one(src: str, dst: str, *, n_slots: int, m_slots: int, k_slots: int) ->
 
 def check_one(path: str, *, n_slots: int, m_slots: int, k_slots: int) -> Dict[str, Any]:
     with np.load(path, allow_pickle=False) as z:
-        need = {"node_type_id", "node_w_norm", "node_h_norm", "node_is_movable",
+        files = set(z.files)
+        need = {"node_type_id", "node_is_movable",
                 "node_state", "node_mask", "component_pad_ptr", "component_pad_ids",
                 "pad_com_id", "pad_net_id", "pad_x", "pad_y", "pad_w", "pad_h",
                 "pad_layer_relation", "pad_mask", "net_array", "net_mask", "G",
                 "spatial_fine", "spatial_coarse", "board", "meta"}
-        missing = sorted(need - set(z.files))
+        missing = sorted(need - files)
         if missing:
             raise ValueError(f"缺字段 {missing}")
+        has_new = {"component_id", "node_w_mm", "node_h_mm"} <= files
+        has_old = {"node_w_norm", "node_h_norm"} <= files
+        if not (has_new or has_old):
+            raise ValueError("缺 node 尺寸字段（需 node_w_mm/h_mm 或 node_w_norm/h_norm）")
         N = int(z["node_mask"].sum())
         M = int(z["pad_mask"].sum())
         K = int(z["net_mask"].sum())
         checks = {
             "node_type_id": (n_slots,),
-            "node_w_norm": (n_slots,),
-            "node_h_norm": (n_slots,),
             "node_is_movable": (n_slots,),
             "node_state": (n_slots, 9),
             "node_mask": (n_slots,),
@@ -171,9 +203,25 @@ def check_one(path: str, *, n_slots: int, m_slots: int, k_slots: int) -> Dict[st
             "spatial_coarse": (1, 20, 20),
             "board": (2,),
         }
+        if has_new:
+            checks.update({"component_id": (n_slots,), "node_w_mm": (n_slots,),
+                           "node_h_mm": (n_slots,)})
+        if has_old:
+            checks.update({"node_w_norm": (n_slots,), "node_h_norm": (n_slots,)})
         for k, shape in checks.items():
             if z[k].shape != shape:
                 raise ValueError(f"{k} 形状 {z[k].shape} ≠ {shape}")
+        if has_new:
+            if not np.array_equal(z["component_id"][:N], np.arange(N, dtype=z["component_id"].dtype)):
+                raise ValueError("packed component_id 前 N 位必须为 0..N-1")
+            if not (z["component_id"][N:] == -1).all():
+                raise ValueError("packed component_id 无效槽位应为 -1")
+        if has_new and has_old:
+            Lb, Hb = float(z["board"][0]), float(z["board"][1])
+            if not np.allclose(z["node_w_mm"][:N] / max(Lb, 1e-9), z["node_w_norm"][:N], atol=1e-5):
+                raise ValueError("node_w_mm / L 与 node_w_norm 不一致")
+            if not np.allclose(z["node_h_mm"][:N] / max(Hb, 1e-9), z["node_h_norm"][:N], atol=1e-5):
+                raise ValueError("node_h_mm / H 与 node_h_norm 不一致")
         for k in ("node_state", "spatial_fine", "spatial_coarse"):
             if not np.isfinite(z[k]).all():
                 raise ValueError(f"{k} 含 NaN/Inf")

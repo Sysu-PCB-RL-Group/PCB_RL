@@ -85,8 +85,16 @@ class BoardData:
         self.pad_lr = np.asarray(r["pad_layer_relation"], dtype=np.int64)
         self.comp_ptr = np.asarray(r["component_pad_ptr"], dtype=np.int64)
         self.pad_count = np.diff(self.comp_ptr)[: self.N]
-        self.node_w = np.asarray(r["node_w_norm"], dtype=np.float64)
-        self.node_h = np.asarray(r["node_h_norm"], dtype=np.float64)
+        if "node_w_mm" in r and "node_h_mm" in r:
+            self.node_w_mm = np.asarray(r["node_w_mm"], dtype=np.float64)
+            self.node_h_mm = np.asarray(r["node_h_mm"], dtype=np.float64)
+            self.node_w = self.node_w_mm / max(self.L, 1e-9)
+            self.node_h = self.node_h_mm / max(self.H, 1e-9)
+        else:
+            self.node_w = np.asarray(r["node_w_norm"], dtype=np.float64)
+            self.node_h = np.asarray(r["node_h_norm"], dtype=np.float64)
+            self.node_w_mm = self.node_w * max(self.L, 1e-9)
+            self.node_h_mm = self.node_h * max(self.H, 1e-9)
         self._rot_cache: Dict[Tuple[int, int], np.ndarray] = {}
         self._bits_cache: Dict[int, Tuple[int, ...]] = {}
 

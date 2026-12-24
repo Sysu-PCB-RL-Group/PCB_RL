@@ -122,8 +122,20 @@ def test_parse_model_text_and_build_x_arrays(tmp_path):
     assert np.allclose(pc2.local_aabb, (0.4, -0.5, 1.6, 0.5), atol=1e-6)
 
     arrays = bx.build_x(model, src, "synthetic", fixed_flags=flags)
+    assert arrays["component_id"].tolist() == [0, 1]
     assert arrays["node_type_id"].shape == (2,)
     assert set(arrays["node_type_id"].tolist()) >= {0, 1}  # R / C
+    # schema v2：固有几何 mm（不除板 L/H），由 pad 局部 bbox 并集得出
+    assert "node_w_norm" not in arrays and "node_h_norm" not in arrays
+    assert arrays["node_w_mm"].dtype == np.float32 and arrays["node_h_mm"].shape == (2,)
+    for i in range(2):
+        ids = np.arange(arrays["component_pad_ptr"][i],
+                        arrays["component_pad_ptr"][i + 1])
+        px, py, pw, ph = arrays["pad_x"][ids], arrays["pad_y"][ids], arrays["pad_w"][ids], arrays["pad_h"][ids]
+        w_exp = float((px + pw / 2).max() - (px - pw / 2).min())
+        h_exp = float((py + ph / 2).max() - (py - ph / 2).min())
+        assert arrays["node_w_mm"][i] == pytest.approx(w_exp, abs=1e-5)
+        assert arrays["node_h_mm"][i] == pytest.approx(h_exp, abs=1e-5)
     assert arrays["G_net_ptr"].tolist() == [0, 2]
     assert arrays["G_component_ids"].tolist() == [0, 1]
     assert arrays["net_array"].shape == (1, 3)

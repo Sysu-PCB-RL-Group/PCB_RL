@@ -37,9 +37,10 @@ def _make_board_npz(path, name, n=4, neg_shift_first=0.0):
     net_arr = np.asarray([[float(n), (max(xs) - min(xs)) / L, 0.0]], dtype=np.float32)
     arrays = {
         "board": np.asarray([L, H], dtype=np.float32),
+        "component_id": np.arange(n, dtype=np.int32),
         "node_type_id": np.zeros((n,), dtype=np.int16),
-        "node_w_norm": np.full((n,), 0.02, dtype=np.float32),
-        "node_h_norm": np.full((n,), 0.04, dtype=np.float32),
+        "node_w_mm": np.full((n,), 0.02 * L, dtype=np.float32),
+        "node_h_mm": np.full((n,), 0.04 * H, dtype=np.float32),
         "node_is_movable": np.ones((n,), dtype=np.bool_),
         "node_state": ns,
         "component_pad_ptr": np.arange(n + 1, dtype=np.int32),
@@ -434,6 +435,34 @@ def test_positive_random_removal_excludes_removed_dynamic_parts(tmp_path):
                           bd.expert_xy[:1, 1], bd.expert_rot[:1])
     assert one_only["spatial_fine"][0].sum() < st["spatial_fine"][0].sum()
     assert one_only["net_array"][0, 0] == 1.0
+
+
+def test_boarddata_v2_intrinsic_mm_component_id_and_board_norm(tmp_path):
+    """schema v2：component_id 显式稠密；node_w_mm 固有 mm，板归一化仅在使用时除 L/H。"""
+    x_dir, _ = _make_traj_dir(tmp_path, {"a": (
+        np.asarray([0.1, 0.3, 0.5, 0.7], np.float32),
+        np.full((4,), 0.2, np.float32), np.zeros((4,), np.int8))})
+    p = os.path.join(x_dir, "boards", "a.npz")
+    bd = td.BoardData(p, "a")
+    assert bd.component_id.tolist() == [0, 1, 2, 3]
+    assert bd.node_w_mm.tolist() == pytest.approx([2.0] * 4)
+    assert bd.node_h_mm.tolist() == pytest.approx([2.0] * 4)
+    assert np.allclose(bd.node_w, 2.0 / 100.0)
+    assert np.allclose(bd.node_h, 2.0 / 50.0)
+    # 同一份固有 mm，板尺寸换成 200×100：mm 不变，归一化尺寸减半
+    with np.load(p, allow_pickle=False) as z:
+        raw = {k: z[k] for k in z.files}
+    meta = json.loads(str(raw["meta"]))
+    meta["board_bbox"] = [0.0, 0.0, 200.0, 100.0]
+    raw["meta"] = np.asarray(json.dumps(meta, ensure_ascii=False))
+    raw["board"] = np.asarray([200.0, 100.0], dtype=np.float32)
+    p2 = tmp_path / "a_big.npz"
+    np.savez_compressed(p2, **raw)
+    bd2 = td.BoardData(str(p2), "a_big")
+    assert np.allclose(bd2.node_w_mm, bd.node_w_mm)
+    assert np.allclose(bd2.node_h_mm, bd.node_h_mm)
+    assert np.allclose(bd2.node_w, bd.node_w / 2.0)
+    assert np.allclose(bd2.node_h, bd.node_h / 2.0)
 
 
 def test_field_features_no_expert_net_leak_and_pad_mask(tmp_path):

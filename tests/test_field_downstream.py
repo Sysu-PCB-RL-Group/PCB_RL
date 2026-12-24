@@ -269,8 +269,9 @@ def test_vgae_global_load_record_ignores_expert_net(tmp_path):
     def make(path, net_bbox_scale):
         n, k, M = 3, 2, 4
         node_type = np.asarray([0, 10, 20], dtype=np.int16)
-        node_w = np.asarray([0.01, 0.02, 0.03], dtype=np.float32)
-        node_h = np.asarray([0.02, 0.03, 0.04], dtype=np.float32)
+        comp_id = np.arange(n, dtype=np.int32)
+        node_w = np.asarray([1.0, 2.0, 3.0], dtype=np.float32)   # mm（固有几何）
+        node_h = np.asarray([2.0, 3.0, 4.0], dtype=np.float32)   # mm
         movable = np.ones((n,), dtype=np.bool_)
         node_mask = np.ones((n,), dtype=np.bool_)
         net_mask = np.ones((k,), dtype=np.bool_)
@@ -284,7 +285,9 @@ def test_vgae_global_load_record_ignores_expert_net(tmp_path):
         net_array[:, 1] = 0.99 * net_bbox_scale
         net_array[:, 2] = 0.98 * net_bbox_scale
         np.savez_compressed(
-            path, node_type_id=node_type, node_w_norm=node_w, node_h_norm=node_h,
+            path, board=np.asarray([100.0, 50.0], dtype=np.float32),
+            component_id=comp_id, node_type_id=node_type,
+            node_w_mm=node_w, node_h_mm=node_h,
             node_is_movable=movable, node_mask=node_mask, net_mask=net_mask,
             G=G_full, pad_net_id=pad_net, pad_mask=pad_mask, net_array=net_array)
     p1, p2 = tmp_path / "a.npz", tmp_path / "b.npz"

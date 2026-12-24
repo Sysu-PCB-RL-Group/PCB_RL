@@ -69,8 +69,13 @@ def _load_record(path: str) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray
         if n == 0 or k == 0:
             return None
         nt = np.asarray(z["node_type_id"][:n], dtype=np.int64)
-        w = np.asarray(z["node_w_norm"][:n], dtype=np.float32)
-        h = np.asarray(z["node_h_norm"][:n], dtype=np.float32)
+        Lb, Hb = float(z["board"][0]), float(z["board"][1])
+        if "node_w_mm" in z.files and "node_h_mm" in z.files:
+            w = np.asarray(z["node_w_mm"][:n], dtype=np.float32) / max(Lb, 1e-9)
+            h = np.asarray(z["node_h_mm"][:n], dtype=np.float32) / max(Hb, 1e-9)
+        else:
+            w = np.asarray(z["node_w_norm"][:n], dtype=np.float32)
+            h = np.asarray(z["node_h_norm"][:n], dtype=np.float32)
         mv = np.asarray(z["node_is_movable"][:n], dtype=np.float32)
         oh = np.zeros((n, TYPE_N), dtype=np.float32)
         oh[np.arange(n), np.clip(nt, 0, TYPE_N - 1)] = 1.0

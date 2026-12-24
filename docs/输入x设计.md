@@ -1,6 +1,6 @@
 # 输入 x 设计（精简版）
 
-> 日期：2026-12-11  
+> 日期：2026-12-11（2026-12-24 schema v2：node 解耦重构：显式 `component_id`、固有 mm 尺寸）  
 > 范围：记录 `x` 的完整输入建模；`G`、`node`、`net`、`pad`、`spatial` 已定。  
 > 目的：描述当前板子、当前局面；不描述后续放置计划。
 
@@ -11,6 +11,12 @@
 - 只考虑**信号 net**；电源/GND 及其 net 不进入 `G` 和 `net_array`。
 - 电源/GND 对应的 pad 仍保留在 `pad_array`，用于碰撞和空间占用。
 - 坐标统一使用板框相对坐标；未布局元件不保留专家最终坐标。
+- **id 口径（schema v2）**：
+  - `component_id`：node 表上的显式本地稠密 id（`(N,) int32 = 0..N-1`，当前等于行号）；
+  - `pad_id`：仍为 pad 表行号（隐式 `0..M-1`）；`component_pad_ids` 存 pad 行号；
+  - `net_id`：仍为 signal net 行/列号（隐式 `0..K-1`）；`pad_net_id` 存 net 行号或 `-1`；
+  - `pad_com_id`、`component_pad_ptr` 下标、`G_component_ids` 均引用 **component_id** 域。
+- 节点固有几何 `node_w_mm/node_h_mm` 用物理 mm（不除板 L/H）；板框相对归一化在使用时（encoder 前处理）用 `board[L,H]` 完成。
 - 结构和索引全局；状态字段当前：
   - 全局静态：`G`、`node_attr`、`pad_array`、`board`；
   - 当前状态：`node_state`、`net_array`、`spatial_fine`、`spatial_coarse`。
@@ -62,27 +68,31 @@ H: net_id -> [component_id, ...]   # 去重、无序
 
 ### 3.4 对齐关系
 
-- `pad_array.net_id` 指向 `G` 的 net 索引。
-- `node_attr.pad_ids` 指向 `pad_array`。
-- `net_array` 按 `G` 的 net 索引对齐。
+- `pad_array.net_id`（`pad_net_id`）指向 `G` 的 net 索引（`-1` = 非信号 net）。
+- `pad_array.com_id`（`pad_com_id`）指向 `component_id`。
+- `node_attr.pad_ids`（`component_pad_ptr / component_pad_ids`）指向 `pad_array` 行号。
+- `G_component_ids` 存 `component_id`；`net_array` 按 `G` 的 net 索引对齐。
 - net 的权威成员是 pad；`G` 是元件级投影。
+- 当前 `component_id` 是本地稠密 `0..N-1`（等于 node 行号）；`pad_id`/`net_id` 仍为对应表行号。
 
 ## 4. node 的设计
 
-### 4.1 `node_attr`：全局静态
+### 4.1 `node_attr`：静态（固有属性与板无关）
 
-| 字段 | 说明 |
-|---|---|
-| `type_id` | 元件功能类型，由 `ref` 前缀归并；机械件作为类型之一 |
-| `w_norm` | 元件 θ=0 时 pad 联合 bbox 宽，按板宽归一化 |
-| `h_norm` | 元件 θ=0 时 pad 联合 bbox 高，按板高归一化 |
-| `pad_ids` | 元件包含的 pad 索引；结构字段，不是数值特征 |
-| `node_is_movable` | 固定件标记；单独数组，`1=可动`、`0=固定` |
+| 字段 | 存储 | 说明 |
+|---|---|---|
+| `component_id` | `(N,) int32`，显式 | 本地稠密 id `0..N-1`（当前=node 行号）；不是特征，供 pad/G 引用 |
+| `node_type_id` | `(N,) int16` | 元件功能类型类别 id（0~44）；**一维 int 存储**，encoder 内再 embedding |
+| `node_w_mm` | `(N,) float32` | 元件 θ=0 时 pad 联合 bbox 宽，**物理 mm**（不除板 L） |
+| `node_h_mm` | `(N,) float32` | 元件 θ=0 时 pad 联合 bbox 高，**物理 mm**（不除板 H） |
+| `pad_ids` | `component_pad_ptr` + `component_pad_ids` | 元件包含的 pad 行号；结构字段，不是数值特征 |
+| `node_is_movable` | `(N,) bool` | 固定件标记；`1=可动`、`0=固定` |
 
-- 尺寸的全局量只有 `w_norm`、`h_norm`；面积、长宽比均派生。
-- 零 pad 机械件：`w_norm = h_norm = 0`。
-- `pad_ids` 用 `component_pad_ptr / component_pad_ids` 变长存储。
+- 固有大小的唯一来源是 `node_w_mm/node_h_mm`；下游要相对板尺寸时在 encoder 前处理除以 `board L/H`；面积、长宽比均派生。
+- 零 pad 机械件：`node_w_mm = node_h_mm = 0`。
+- `pad_ids` 用 `component_pad_ptr / component_pad_ids` 变长存储；`pad_com_id` 为其逆映射（均引用 `component_id`）。
 - `node_is_movable` 同时用于动作掩码；固定件仍保留在 `node_attr` / `G` / `pad_array` 中。
+- 同型号 footprint/pad 模板跨板复用（方案 B）尚未启用：当前仍是板内实例表；本版先把尺寸改回固有 mm、id 显式化，解除对板 L/H 和行序的隐式耦合。
 
 ### 4.2 `node_state`：当前布局状态
 
@@ -176,20 +186,33 @@ D_{a,b} = \sum_{i \in \text{placed}}
 
 ## 8. 维度
 
-| 部分 | 维度 |
+**raw x 存储字段（schema v2）**
+
+| 部分 | 原始维度/形态 |
 |---|---|
-| `G` | 变长 `N × K`，建议稀疏关联 |
-| `node_attr` | `10` = `type_id` embedding 8 + `w_norm/h_norm` 2 |
-| `node_is_movable` | `1` |
-| `node_state` | `9` = `is_placed` 1 + `x/y` 2 + `rot` 4 + `layer` 2 |
-| node 合计 | `20` |
-| `pad_array` | 每 pad `7` = `x/y/w/h` 4 + `layer_relation` one-hot 3 |
-| `net_array` | 每 net `3` |
-| `board` | `2` |
+| `G` | 变长 `N × K`，CSR：`G_net_ptr (K+1)` + `G_component_ids (E)` |
+| `component_id` | `N`（id，不是特征） |
+| `node_type_id` | `N`（1 维 int16 类别） |
+| `node_w_mm`, `node_h_mm` | `N × 2`（物理 mm） |
+| `node_is_movable` | `N` |
+| `node_state` | `N × 9`（`is_placed`1 + `x/y`2 + `rot`4 + `layer`2） |
+| `pad_array` | 每 pad 7 数值（局部 mm `x/y/w/h` + `layer_relation` 类别）+ `pad_com_id` / `pad_net_id` 引用 |
+| `net_array` | 每 net 3（`n_placed_pads` + `placed_bbox_w/h`） |
+| `board` | 2（`[L,H]` mm） |
 | `spatial_fine` | `3 × 200 × 200` |
 | `spatial_coarse` | `1 × 20 × 20` |
 
-`id / com_id / net_id` 是索引，不计入特征维度。
+**encoder 输入维度（示例：统一字段编码接口）**
+
+| 部分 | 维度 |
+|---|---|
+| `node` | `type embedding 8 + slot embedding 8 + w/h 2 + movable 1 + node_state 9 = 28`（w/h 在 encoder 前按板 L/H 归一化） |
+| `pad` | 每 pad `4 (x/L,y/H,w/L,h/H) + layer one-hot 3 + placed 1 + 全局 x/y 2 = 10` |
+| `net` | 每 net `动态 5 + 静态 net_total/net_deg 2 = 7` |
+| `spatial_fine` | `3 × 200 × 200` |
+| `spatial_coarse` | `1 × 20 × 20` |
+
+`component_id / pad 行号 / net 行号` 是索引，不计入特征维度；`type_id` 的 one-hot/embedding 是 encoder 侧转换，不是 x 存储内容。
 
 ## 9. 备注
 

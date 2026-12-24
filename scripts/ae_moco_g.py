@@ -33,10 +33,17 @@ def node_features(z) -> np.ndarray:
     one = np.zeros((n, TYPE_N), dtype=np.float32)
     one[np.arange(n), np.clip(t, 0, TYPE_N - 1)] = 1.0
     ns = z["node_state"][:n]
+    if "node_w_norm" in z.files:
+        w = z["node_w_norm"][:n]
+        h = z["node_h_norm"][:n]
+    else:
+        Lb, Hb = float(z["board"][0]), float(z["board"][1])
+        w = z["node_w_mm"][:n] / max(Lb, 1e-9)
+        h = z["node_h_mm"][:n] / max(Hb, 1e-9)
     return np.concatenate([
         one,
-        z["node_w_norm"][:n, None].astype(np.float32),
-        z["node_h_norm"][:n, None].astype(np.float32),
+        w[:, None].astype(np.float32),
+        h[:, None].astype(np.float32),
         z["node_is_movable"][:n, None].astype(np.float32),
         ns[:, 1:3],
     ], axis=1).astype(np.float32)

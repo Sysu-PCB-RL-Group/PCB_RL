@@ -14,10 +14,10 @@
     <out>/index.json
     <out>/errors.jsonl
 
-设计口径见 docs/输入x设计.md：
-- G：元件级信号 net 超图（CSR）
-- node_type_id / node_w_norm / node_h_norm / node_state
-- pad_*：bbox 表
+设计口径见 docs/输入x设计.md（schema v2）：
+- component_id（本地稠密 0..N-1，显式存储）/ node_type_id（int 类别）
+  / node_w_mm / node_h_mm（封装 bbox 物理 mm，不除板 L/H）/ node_state
+- pad_*：bbox 表（局部 mm + pad_com_id / pad_net_id）
 - net_array：n_placed_pads + placed_bbox_w/h
 - spatial_fine：3×200×200
 - spatial_coarse：1×20×20
@@ -49,7 +49,7 @@ if os.name == "nt":
 from utils.kicad_utils import model_cache as mc  # noqa: E402
 from utils.kicad_utils import pcb_model as pm  # noqa: E402
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 GRID = 200
 COARSE = 20
 SIGMA_CELLS = 2.0
@@ -215,16 +215,17 @@ def build_x(model, source: str, board: str, *,
             pad_to_comp[id(pad)] = i
 
     # ---- node_attr / node_state ----
+    component_id = np.arange(N, dtype=np.int32)     # 显式本地 component id（当前=行号）
     node_type = np.zeros((N,), dtype=np.int16)
-    node_w = np.zeros((N,), dtype=np.float32)
-    node_h = np.zeros((N,), dtype=np.float32)
+    node_w_mm = np.zeros((N,), dtype=np.float32)    # 固有几何：封装 bbox 宽 mm（θ=0）
+    node_h_mm = np.zeros((N,), dtype=np.float32)    # 固有几何：封装 bbox 高 mm（θ=0）
     node_state = np.zeros((N, 9), dtype=np.float32)
 
     for i, fp in enumerate(fps):
         node_type[i] = _type_id(fp)
         bx0, by0, bx1, by1 = _pad_bbox_union(fp)
-        node_w[i] = max(0.0, bx1 - bx0) / L
-        node_h[i] = max(0.0, by1 - by0) / H
+        node_w_mm[i] = max(0.0, bx1 - bx0)
+        node_h_mm[i] = max(0.0, by1 - by0)
 
         node_state[i, 0] = 1.0  # 专家最终板：全部已布局
         node_state[i, 1] = (float(fp.anchor[0]) - x0) / L
@@ -362,9 +363,10 @@ def build_x(model, source: str, board: str, *,
 
     return {
         "board": np.asarray([L, H], dtype=np.float32),
+        "component_id": component_id,
         "node_type_id": node_type,
-        "node_w_norm": node_w,
-        "node_h_norm": node_h,
+        "node_w_mm": node_w_mm,
+        "node_h_mm": node_h_mm,
         "node_is_movable": node_is_movable,
         "node_state": node_state,
         "component_pad_ptr": comp_ptr,
@@ -442,7 +444,7 @@ def _one(src: str, board: str, out: str, overwrite: bool, density_max: Optional[
 def _validate_npz(path: str) -> Dict[str, Any]:
     z = np.load(path, allow_pickle=False)
     required = {
-        "board", "node_type_id", "node_w_norm", "node_h_norm",
+        "board", "component_id", "node_type_id", "node_w_mm", "node_h_mm",
         "node_is_movable", "node_state",
         "component_pad_ptr", "component_pad_ids", "pad_com_id", "pad_net_id",
         "pad_x", "pad_y", "pad_w", "pad_h", "pad_layer_relation",
@@ -455,6 +457,14 @@ def _validate_npz(path: str) -> Dict[str, Any]:
     N = len(z["node_type_id"])
     M = len(z["pad_com_id"])
     K = max(0, len(z["G_net_ptr"]) - 1)
+    if z["component_id"].shape != (N,) or not np.array_equal(
+            z["component_id"], np.arange(N, dtype=z["component_id"].dtype)):
+        raise ValueError("component_id 必须是 0..N-1 的显式本地稠密 id")
+    for key in ("node_w_mm", "node_h_mm"):
+        if z[key].shape != (N,):
+            raise ValueError(f"{key} 形状错误：{z[key].shape}")
+        if not np.isfinite(z[key]).all() or float(z[key].min(initial=0.0)) < 0:
+            raise ValueError(f"{key} 含 NaN/负值")
     if z["node_state"].shape != (N, 9):
         raise ValueError(f"node_state 形状错误：{z['node_state'].shape}")
     if z["node_is_movable"].shape != (N,):

@@ -6,9 +6,9 @@
         --report result/x_text_vs_kicad_b0.json
 
 统计：
-- 结构字段（要求逐元素完全相等）：N/M/K 计数、node_type_id、node_is_movable、
+- 结构字段（要求逐元素完全相等）：N/M/K 计数、component_id、node_type_id、node_is_movable、
   component_pad_ptr/ids、pad_com_id/pad_net_id/pad_layer_relation、G_net_ptr/G_component_ids
-- 连续字段最大绝对差：board、node_w/h_norm、node_state、pad_x/y/w/h、net_array
+- 连续字段最大绝对差：board、node_w/h（当前 schema 为 mm；与旧 norm 比较时按 board 归一到归一化值）、node_state、pad_x/y/w/h、net_array
 - 板框 bbox 差：区分 KiCad GetBoardPolygonOutlines 跨进程/严格-推断差异导致的 <= stroke/2 偏移
 - spatial_fine/spatial_coarse 差异：最大差值与 >1e-4 像素数
 """
@@ -29,10 +29,32 @@ STRUCT_FIELDS = (
     "G_net_ptr", "G_component_ids",
 )
 CONT_FIELDS = (
+    "board", "node_state",
+    "pad_x", "pad_y", "pad_w", "pad_h", "net_array",
+)
+CONT_REPORT_KEYS = (
     "board", "node_w_norm", "node_h_norm", "node_state",
     "pad_x", "pad_y", "pad_w", "pad_h", "net_array",
 )
 SPATIAL_FIELDS = ("spatial_fine", "spatial_coarse")
+
+
+def _component_id(d: Dict[str, Any]) -> np.ndarray:
+    if "component_id" in d:
+        return np.asarray(d["component_id"])
+    n = len(d["node_type_id"])
+    return np.arange(n, dtype=np.int32)
+
+
+def _node_wh_norm(d: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
+    """统一成归一化尺寸：新 schema 用 node_w_mm/board L；旧 schema 直接 node_w_norm。"""
+    L = max(float(d["board"][0]), 1e-9)
+    H = max(float(d["board"][1]), 1e-9)
+    if "node_w_mm" in d:
+        return (np.asarray(d["node_w_mm"], dtype=np.float64) / L,
+                np.asarray(d["node_h_mm"], dtype=np.float64) / H)
+    return (np.asarray(d["node_w_norm"], dtype=np.float64),
+            np.asarray(d["node_h_norm"], dtype=np.float64))
 
 
 def _load(path: str) -> Dict[str, Any]:
@@ -55,6 +77,11 @@ def compare_one(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
                      "b": [mb.get("n_components"), mb.get("n_pads"), mb.get("n_signal_nets")]}
     out["counts_equal"] = out["counts"]["a"] == out["counts"]["b"]
     struct_bad = []
+    ca, cb = _component_id(a), _component_id(b)
+    if ca.shape != cb.shape:
+        struct_bad.append(f"component_id:shape{ca.shape}/{cb.shape}")
+    elif not np.array_equal(ca, cb):
+        struct_bad.append(f"component_id:diff{int((ca != cb).sum())}/{ca.size}")
     for k in STRUCT_FIELDS:
         if k not in a or k not in b:
             struct_bad.append(f"{k}:missing")
@@ -71,7 +98,7 @@ def compare_one(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
     out["bbox_a"] = bb_a.tolist()
     out["bbox_b"] = bb_b.tolist()
 
-    cont = {}
+    cont: Dict[str, float] = {}
     for k in CONT_FIELDS:
         if k not in a or k not in b or a[k].shape != b[k].shape:
             cont[k] = 999.0
@@ -79,8 +106,14 @@ def compare_one(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
             cont[k] = 0.0
         else:
             cont[k] = float(np.abs(a[k].astype(np.float64) - b[k].astype(np.float64)).max())
-    out["cont"] = cont
-    out["cont_max"] = max(cont.values()) if cont else 0.0
+    wa, ha = _node_wh_norm(a)
+    wb, hb = _node_wh_norm(b)
+    cont["node_w_norm"] = float(np.abs(wa - wb).max()) if wa.shape == wb.shape and wa.size else (
+        0.0 if wa.shape == wb.shape else 999.0)
+    cont["node_h_norm"] = float(np.abs(ha - hb).max()) if ha.shape == hb.shape and ha.size else (
+        0.0 if ha.shape == hb.shape else 999.0)
+    out["cont"] = {k: cont[k] for k in CONT_REPORT_KEYS}
+    out["cont_max"] = max(out["cont"].values()) if out["cont"] else 0.0
 
     sp = {}
     for k in SPATIAL_FIELDS:
@@ -118,7 +151,7 @@ def main() -> int:
     tiny_board_diff = []        # bbox diff in (1e-4, 0.01]
     pixel_boards = []
     exact_cont_bad = []
-    max_cont_exact = {k: 0.0 for k in CONT_FIELDS}
+    max_cont_exact = {k: 0.0 for k in CONT_REPORT_KEYS}
     max_bbox_diff = 0.0
     for i, board in enumerate(common, 1):
         ra = compare_one(_load(ba[board]), _load(bb[board]))
