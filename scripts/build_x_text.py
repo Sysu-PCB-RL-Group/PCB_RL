@@ -582,11 +582,20 @@ def parse_model_text(src_path: str, board: str) -> Tuple[pm.PcbModel, List[bool]
         is_fixed = bool(locked) or any(k in libname.upper() for k in bx._MECH_HINTS) \
             or (not any(p.net_id for p in pads))
         fixed_flags.append(is_fixed)
+        # DQN/PcbEnv/order_plan 需要 footprint 的 hull AABB（θ=0 局部 + 当前转换角全局）；
+        # 由 pad 的 local_aabb 并集计算（与 pcb_model.Footprint 口径一致）。
+        lx0 = min(p.local_aabb[0] for p in pads)
+        ly0 = min(p.local_aabb[1] for p in pads)
+        lx1 = max(p.local_aabb[2] for p in pads)
+        ly1 = max(p.local_aabb[3] for p in pads)
+        local_hull = (float(lx0), float(ly0), float(lx1), float(ly1))
+        hull_aabb = pm.rotate_aabb(local_hull, rot_idx * 90.0, (ax, ay))
         fps.append(pm.Footprint(
             ref=ref, fpid=libname, anchor=(ax, ay),
             rotation_deg_raw=raw_deg, rotation_index=rot_idx,
             layer=fp_layer, flipped=(fp_layer == 1),
-            hull_aabb=(0.0, 0.0, 0.0, 0.0), pads=tuple(pads)))
+            hull_aabb=tuple(float(v) for v in hull_aabb), pads=tuple(pads),
+            local_hull_aabb=local_hull))
 
     if not top_edges:
         raise ValueError("找不到 Edge.Cuts 板框几何")

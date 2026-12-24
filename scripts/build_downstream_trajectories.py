@@ -40,7 +40,11 @@ if ROOT not in sys.path:
 STEP_DQN = 0
 STEP_RANDOM_LEGAL = 1
 STEP_RANDOM_RELAXED = 2
-STEP_SOURCE_NAMES = {STEP_DQN: "dqn", STEP_RANDOM_LEGAL: "random_legal", STEP_RANDOM_RELAXED: "random_relaxed"}
+STEP_MASK_RANDOM = 3
+STEP_PAD = 255
+STEP_SOURCE_NAMES = {STEP_DQN: "dqn", STEP_RANDOM_LEGAL: "random_legal",
+                     STEP_RANDOM_RELAXED: "random_relaxed", STEP_MASK_RANDOM: "mask_random",
+                     STEP_PAD: "pad"}
 GRID_BINS = 200
 
 
@@ -241,8 +245,12 @@ def _get_agent():
     return agent
 
 
-def _dqn_trajectory(board: str, board_path: str) -> Dict[str, Any]:
-    """用 PcbEnv + 旧 DQN 贪心走一局，返回放置顺序（x 节点索引）与位姿（归一化）。"""
+def _dqn_trajectory(board: str, board_path: str, policy: str = "dqn") -> Dict[str, Any]:
+    """用 PcbEnv 走一局，返回放置顺序（x 节点索引）与位姿（归一化）。
+
+    policy="dqn"        : 旧 DQN checkpoint 贪心（mask=action_masks）
+    policy="pseudo_dqn" : action_masks 内均匀随机选位姿（不需要 DQN 权重，走合法 mask）
+    """
     from env import policy_net as pn
     from env.pcb_env import PcbEnv
     from utils.kicad_utils import model_cache as mc
@@ -259,7 +267,7 @@ def _dqn_trajectory(board: str, board_path: str) -> Dict[str, Any]:
     items = sorted(enumerate(model.footprints), key=lambda t: (t[1].ref, t[0]))
     ref_to_x: Dict[str, int] = {fp.ref: xi for xi, (_mi, fp) in enumerate(items)}
 
-    agent = _get_agent()
+    agent = _get_agent() if policy != "pseudo_dqn" else None
     env = PcbEnv(board=board, boards=[board], cache_root=cache_root,
                  use_lookahead=False, verify=False, with_contrib=False,
                  resample_dead_start=False)
@@ -268,12 +276,18 @@ def _dqn_trajectory(board: str, board_path: str) -> Dict[str, Any]:
     poses: List[Tuple[float, float, int]] = []
     order_refs: List[str] = list(env.order)
     terminated = False
+    rng_pseudo = np.random.default_rng(_seed_of(_W.get("seed", 0), "pseudo_mask", board))
     while True:
         mask = env.action_masks()
         if not mask.any():
             break
         old_idx = int(env.state.index)
-        action = pn.masked_argmax(agent.q_values(obs)[0], mask)
+        if policy == "pseudo_dqn":
+            flat = np.flatnonzero(mask.ravel())
+            a_flat = int(flat[int(rng_pseudo.integers(0, len(flat)))])
+            action = tuple(int(v) for v in np.unravel_index(a_flat, mask.shape))
+        else:
+            action = pn.masked_argmax(agent.q_values(obs)[0], mask)
         obs, _r, term, trunc, info = env.step(action)
         ref = env.state.order[old_idx]
         x, y, rot = env.state.poses[ref]
@@ -297,7 +311,8 @@ def _process_one(path: str, args_dict: Dict[str, Any]) -> Dict[str, Any]:
     mode = args_dict["mode"]
     cache_dir = args_dict["cache_dir"]
     has_cache = bool(cache_dir) and os.path.isfile(os.path.join(cache_dir, f"{board}.pkl"))
-    want_dqn = mode == "dqn" or (mode == "auto" and has_cache)
+    want_pseudo = mode == "pseudo_dqn"
+    want_dqn = want_pseudo or mode == "dqn" or (mode == "auto" and has_cache)
     error = None
     order = None
     neg_poses: List[Tuple[float, float, int, int]] = []
@@ -305,33 +320,50 @@ def _process_one(path: str, args_dict: Dict[str, Any]) -> Dict[str, Any]:
     dqn_len = 0
     stop_reason = ""
     used_dqn = False
+    valid_steps = None
     if want_dqn:
         try:
-            d = _dqn_trajectory(board, path)
+            d = _dqn_trajectory(board, path, policy=("pseudo_dqn" if want_pseudo else "dqn"))
             order = d["order_comp"]
             poses_mm = d["poses_mm"]
-            rng = np.random.default_rng(_seed_of(args_dict["seed"], "fill", board))
-            rec = PlacementRecorder(bd, rng)
-            # 先按 DQN 顺序把已放步写入（并用其位姿占位）
-            for t, (mx, my, mrot) in enumerate(poses_mm):
-                c = int(order[t])
-                xn = (mx - bd.x0) / bd.L
-                yn = (my - bd.y0) / bd.H
-                neg_poses.append((xn, yn, int(mrot), STEP_DQN))
-                rec.place(c, int(mrot), xn, yn)
-            dqn_len = len(neg_poses)
-            # 剩余进度用随机合法放置补齐
-            for t in range(dqn_len, bd.N):
-                c = int(order[t])
-                xn, yn, rot, src = rec.sample_pose(c)
-                neg_poses.append((xn, yn, int(rot), src))
-                rec.place(c, int(rot), xn, yn)
-            source = "dqn"
-            stop_reason = d["stop_reason"]
-            used_dqn = True
+            if want_pseudo:
+                # 伪 DQN：只保留 PcbEnv 合法 mask 内实际放下的前缀；mask 空即停
+                for t, (mx, my, mrot) in enumerate(poses_mm):
+                    xn = (mx - bd.x0) / bd.L
+                    yn = (my - bd.y0) / bd.H
+                    neg_poses.append((xn, yn, int(mrot), STEP_MASK_RANDOM))
+                dqn_len = len(neg_poses)
+                valid_steps = int(dqn_len)
+                source = "pseudo_dqn_mask"
+                stop_reason = d["stop_reason"]
+                used_dqn = False
+                # 对齐 N 行数组：unused 尾步填 pad 标记（下游只读前 valid_steps）
+                while len(neg_poses) < bd.N:
+                    neg_poses.append((0.0, 0.0, 0, STEP_PAD))
+            else:
+                rng = np.random.default_rng(_seed_of(args_dict["seed"], "fill", board))
+                rec = PlacementRecorder(bd, rng)
+                # 先按 DQN 顺序把已放步写入（并用其位姿占位）
+                for t, (mx, my, mrot) in enumerate(poses_mm):
+                    c = int(order[t])
+                    xn = (mx - bd.x0) / bd.L
+                    yn = (my - bd.y0) / bd.H
+                    neg_poses.append((xn, yn, int(mrot), STEP_DQN))
+                    rec.place(c, int(mrot), xn, yn)
+                dqn_len = len(neg_poses)
+                # 剩余进度用随机合法放置补齐
+                for t in range(dqn_len, bd.N):
+                    c = int(order[t])
+                    xn, yn, rot, src = rec.sample_pose(c)
+                    neg_poses.append((xn, yn, int(rot), src))
+                    rec.place(c, int(rot), xn, yn)
+                source = "dqn"
+                stop_reason = d["stop_reason"]
+                used_dqn = True
+                valid_steps = int(bd.N)
         except Exception as e:  # DQN 失败 ⇒ 记录并退回随机
             error = f"{type(e).__name__}: {e}"
-            if mode == "dqn":
+            if mode in ("dqn", "pseudo_dqn"):
                 raise
             order = None
             neg_poses = []
@@ -349,7 +381,10 @@ def _process_one(path: str, args_dict: Dict[str, Any]) -> Dict[str, Any]:
             rec.place(c, int(rot), xn, yn)
         dqn_len = 0
         stop_reason = stop_reason or "random_only"
+        valid_steps = int(bd.N)
 
+    if valid_steps is None:
+        valid_steps = int(bd.N)
     order_arr = np.asarray(order, dtype=np.int32)
     assert len(order_arr) == bd.N
     dqn_arr = np.asarray([[p[0], p[1], p[2]] for p in neg_poses], dtype=np.float32).reshape(bd.N, 3)
@@ -367,6 +402,7 @@ def _process_one(path: str, args_dict: Dict[str, Any]) -> Dict[str, Any]:
         "meta": {
             "board": board, "n": int(bd.N), "source": source,
             "used_dqn": bool(used_dqn), "dqn_len": int(dqn_len),
+            "valid_steps": int(valid_steps),
             "stop_reason": stop_reason, "step_counts": counts,
             "error": error,
         },
@@ -376,7 +412,7 @@ def _process_one(path: str, args_dict: Dict[str, Any]) -> Dict[str, Any]:
 def _init_worker(args_dict: Dict[str, Any]) -> None:
     _W.clear()
     _W.update({"ckpt": args_dict["ckpt"], "cache_dir": args_dict["cache_dir"],
-               "agent": None, "bd": None})
+               "seed": args_dict.get("seed", 0), "agent": None, "bd": None})
     try:
         import torch
         torch.set_num_threads(1)
@@ -391,7 +427,8 @@ def main() -> int:
     ap.add_argument("--out", default=os.path.join("result", "trajectories_full"))
     ap.add_argument("--cache-dir", default=None, help="PcbModel 缓存目录（有则 auto 模式用 DQN）")
     ap.add_argument("--ckpt", default=os.path.join("output", "best.pt"))
-    ap.add_argument("--mode", choices=["auto", "dqn", "random"], default="auto")
+    ap.add_argument("--mode", choices=["auto", "dqn", "random", "pseudo_dqn"], default="auto",
+                    help="pseudo_dqn=不用权重，PcbEnv 合法 mask 内随机选位姿（需要 --cache-dir）")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=20261212)
     ap.add_argument("--boards", nargs="*", default=None)

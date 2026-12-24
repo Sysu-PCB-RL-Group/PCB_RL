@@ -332,12 +332,27 @@ class WorkerState:
         i = self.pos_of[board]
         return self.e_comp[self.e_ptr[i]:self.e_ptr[i + 1]]
 
+    def valid_steps(self, board: str) -> int:
+        """该板负轨迹可采样的有效步数上限（1..valid_steps）；pseudo_dqn 的 pad 尾步不计入。"""
+        m = self.board_meta.get(board, {})
+        n = int(m.get("n", 0))
+        if n <= 0:
+            i = self.pos_of[board]
+            n = int(self.e_ptr[i + 1] - self.e_ptr[i])
+        vs = m.get("valid_steps", n)
+        try:
+            vs = int(vs)
+        except (TypeError, ValueError):
+            vs = n
+        return max(0, min(n, vs))
+
     def neg_step_poses(self, board: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """负轨迹按**放置步顺序**返回 `(comp_step, x_step, y_step, rot_step)`。
 
         约定（与 `build_downstream_trajectories.py` 写盘一致）：
         第 t 步放置节点 `comp_step[t]`，其位姿是 `(x_step[t], y_step[t], rot_step[t])`。
         负样本前缀 = `comp_step[:m]` + 对应 `[:m]` 位姿。
+        仅前 `valid_steps(board)` 步有效（pseudo_dqn 的 tail 为 pad）。
         """
         got = self._neg_cache.get(board)
         if got is not None:
@@ -1047,6 +1062,9 @@ class TrainBatches(IterableDataset):
             order = ws.order(board)
             if len(order) != n:
                 raise ValueError(f"{board}: order 长度 {len(order)} ≠ N {n}")
+            vmax = ws.valid_steps(board)
+            if vmax < 1:
+                continue
             ok = False
             k = 0
             placed_pos = None
@@ -1054,12 +1072,12 @@ class TrainBatches(IterableDataset):
             nx_pos = ny_pos = nr_pos = None
             nx_neg = ny_neg = nr_neg = None
             if sampling == "matched_progress":
-                # 负样本：DQN/补位轨迹前缀（前 k 步，同进度 k/N）
+                # 负样本：DQN/伪DQN 轨迹前缀（前 k 步，同进度 k/N；k 仅在 1..valid_steps 内采）
                 # 正样本：与负样本**同一个轨迹前缀 S**（同元件集合），仅位姿换成专家位姿
                 # （不再随机抽子集，避免“已放置元件大小/类型分布不同”的 shortcut）
                 comp_step, xs, ys, rs = ws.neg_step_poses(board)
                 for _attempt in range(8):
-                    k = int(rng.integers(1, n + 1))
+                    k = int(rng.integers(1, vmax + 1))
                     placed_neg = comp_step[:k]
                     nx_neg, ny_neg, nr_neg = xs[:k], ys[:k], rs[:k]
                     if not _neg_consistent(bd, placed_neg, nx_neg, ny_neg, nr_neg):
@@ -1077,10 +1095,11 @@ class TrainBatches(IterableDataset):
                 if len(nx) != n:
                     raise ValueError(f"{board}: dqn_actions 长度 {len(nx)} ≠ N {n}")
                 for _attempt in range(8):
-                    k = int(rng.integers(1, n + 1))
+                    k = int(rng.integers(1, vmax + 1))
                     if sampling == "random_subset":
                         sub_rng = np.random.default_rng(int(rng.integers(0, 2**63 - 1)))
-                        placed = sub_rng.choice(n, size=k, replace=False).astype(np.int64)
+                        pool = order[:vmax] if vmax < n else np.arange(n)
+                        placed = sub_rng.choice(pool, size=k, replace=False).astype(np.int64)
                     else:
                         placed = order[:k]
                     if not _neg_consistent(bd, placed, nx[placed], ny[placed], nrot[placed]):
@@ -1146,6 +1165,9 @@ class EvalBatches(IterableDataset):
             if len(order) != bd.N:
                 raise ValueError(f"{e['board']}: order 长度不符")
             k = int(e["k"])
+            vmax = ws.valid_steps(e["board"])
+            if k < 1 or k > vmax:
+                raise ValueError(f"{e['board']}: eval k={k} 超出 valid_steps={vmax}")
             if sampling == "matched_progress":
                 comp_step, xs, ys, rs = ws.neg_step_poses(e["board"])
                 placed = comp_step[:k]
@@ -1319,20 +1341,24 @@ def _graph_dim_of(branch: str, ckpt: Optional[str]) -> int:
 # ===================== manifest 构造 =====================
 
 
-def _candidate_ks(n: int, count: int) -> List[int]:
+def _candidate_ks(limit: int, count: int) -> List[int]:
+    """在 1..limit（= min(N, valid_steps)）内均匀挑 count 个进度点，并附加从大到小的候选。"""
     cand: List[int] = []
+    lim = int(max(0, limit))
+    if lim < 1:
+        return cand
     for j in range(max(count, 1)):
-        k = int(round((j + 0.5) / max(count, 1) * n))
-        k = max(1, min(n, k))
+        k = int(round((j + 0.5) / max(count, 1) * lim))
+        k = max(1, min(lim, k))
         if k not in cand:
             cand.append(k)
     if len(cand) < count:
-        for k in range(1, n + 1):
+        for k in range(1, lim + 1):
             if k not in cand:
                 cand.append(k)
             if len(cand) >= count + 8:
                 break
-    for k in range(n, 0, -1):
+    for k in range(lim, 0, -1):
         if k not in cand:
             cand.append(k)
     return cand
@@ -1368,7 +1394,9 @@ def build_eval_manifest(boards: Sequence[str], config: Dict[str, Any]) -> Tuple[
             raise KeyError(f"轨迹索引缺少板：{board}")
         bm = tmeta[board]
         n = int(bm["n"])
-        if n < 1:
+        vmax = int(bm.get("valid_steps", n))
+        vmax = max(0, min(n, vmax))
+        if n < 1 or vmax < 1:
             continue
         pi = pos_of[board]
         order = e_comp[e_ptr[pi]:e_ptr[pi + 1]]
@@ -1387,7 +1415,8 @@ def build_eval_manifest(boards: Sequence[str], config: Dict[str, Any]) -> Tuple[
         def placed_for(k: int) -> np.ndarray:
             if sampling == "random_subset":
                 rng = np.random.default_rng(_seed_of(split_seed, "subset", board, k))
-                return rng.choice(n, size=k, replace=False)
+                pool = order[:vmax] if vmax < n else np.arange(n)
+                return rng.choice(pool, size=k, replace=False)
             return order[:k]
 
         def neg_expert_consistent(k: int) -> bool:
@@ -1409,7 +1438,7 @@ def build_eval_manifest(boards: Sequence[str], config: Dict[str, Any]) -> Tuple[
                          & (rk == ex_rot[placed])).all())
 
         accepted: List[int] = []
-        for k in _candidate_ks(n, n_each):
+        for k in _candidate_ks(vmax, n_each):
             if len(accepted) >= n_each:
                 break
             if neg_expert_consistent(k):

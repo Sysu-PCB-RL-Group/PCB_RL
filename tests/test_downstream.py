@@ -411,6 +411,63 @@ def test_matched_progress_eval_batches_same_prefix_pos_neg(tmp_path):
         assert ns[1, c, 2] == pytest.approx(float(ys[t]), abs=1e-6)
 
 
+def test_valid_steps_clamps_sampling_manifest_and_pad_tail(tmp_path):
+    """伪 DQN：下游 k 只在 1..valid_steps 采样；manifest / EvalBatches 不使用 pad 尾步。"""
+    order = np.asarray([2, 0, 3, 1], dtype=np.int64)
+    step_xy = [(0.90, 0.60, 0), (0.15, 0.60, 1), (0.85, 0.60, 2), (0.35, 0.12, 3)]
+    x_dir, traj_dir = _custom_order_traj(tmp_path, order=order, step_xy=step_xy)
+    idx_path = os.path.join(traj_dir, "index.json")
+    with open(idx_path, encoding="utf-8") as fh:
+        idx = json.load(fh)
+    idx["boards"][0]["valid_steps"] = 2
+    with open(idx_path, "w", encoding="utf-8") as fh:
+        json.dump(idx, fh, ensure_ascii=False)
+    # 尾步写 pad 标记（与 build_downstream_trajectories pseudo_dqn 一致）
+    act_path = os.path.join(traj_dir, "dqn_actions.npz")
+    with np.load(act_path, allow_pickle=False) as z:
+        arrs = {k: z[k] for k in z.files}
+    arrs["x"][2:] = 0.0
+    arrs["y"][2:] = 0.0
+    arrs["rot"][2:] = 0
+    arrs["step_source"][:2] = 3
+    arrs["step_source"][2:] = 255
+    np.savez_compressed(act_path, **arrs)
+    cfg = {"x_dir": x_dir, "traj_dir": traj_dir, "graph_branch": "none",
+           "graph_ckpt": None, "graph_dim": 0, "sampling": "matched_progress",
+           "seed": 123, "eval_seed": 7, "eval_per_side": 4, "workers": 0,
+           "raw_n_slots": 1024, "raw_m_slots": 4096, "raw_k_slots": 512}
+    td._WS = None
+    td._WS_KEY = None
+    ws = td._ensure_worker(cfg)
+    assert ws.valid_steps("a") == 2
+    comp_step, xs, ys, _rs = ws.neg_step_poses("a")
+    seen_ks = set()
+    for epoch in range(1, 13):
+        for b in td.TrainBatches(["a"], cfg, epoch=epoch, boards_per_batch=8):
+            metas = b["_meta"]
+            assert [m["y"] for m in metas] == [1, 0]
+            mp, mn = metas
+            assert mp["k"] == mn["k"] and 1 <= mp["k"] <= 2
+            seen_ks.add(mp["k"])
+            ns = b["node_in"][:, :, 48:57].numpy()
+            pos_idx = np.where(ns[0, :, 0] > 0.5)[0]
+            neg_idx = np.where(ns[1, :, 0] > 0.5)[0]
+            assert set(pos_idx.tolist()) == set(neg_idx.tolist()) == set(comp_step[:mp["k"]].tolist())
+            for t in range(mp["k"]):
+                c = int(comp_step[t])
+                assert ns[1, c, 1] == pytest.approx(float(xs[t]), abs=1e-6)
+                assert ns[1, c, 2] == pytest.approx(float(ys[t]), abs=1e-6)
+    assert seen_ks <= {1, 2}
+    entries, _amb = td.build_eval_manifest(["a"], cfg)
+    ks = sorted({e["k"] for e in entries})
+    assert ks == [1, 2] and all(e["k"] <= 2 for e in entries)
+    tb = list(td.EvalBatches(entries[:2], cfg, batch_size=2))
+    assert len(tb) == 1
+    bad = [dict(entries[0], k=3), dict(entries[1], k=3)]
+    with pytest.raises(ValueError, match="valid_steps"):
+        list(td.EvalBatches(bad, cfg, batch_size=2))
+
+
 def test_rebuild_subset_excludes_removed_dynamic_parts(tmp_path):
     """局部状态（placed=[0,2]）：未放置元的 node_state/动态 pad/net 接口不参与当前布局。"""
     x_dir, _ = _make_traj_dir(tmp_path, {"a": (
