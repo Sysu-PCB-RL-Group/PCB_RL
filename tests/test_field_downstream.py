@@ -184,83 +184,113 @@ def test_field_g_encoder_k0_and_masked_empty():
 
 
 def _vgae_batch(B=2, N=4, K=3, seed=0, node_mask=None, net_mask=None):
+    """新 VGAE 输入口：node_type_id int + node_attr 3 + xnet 2 + G + masks（无 one-hot45）。"""
     rng = np.random.default_rng(seed)
-    xc = torch.from_numpy(rng.random((B, N, 48)).astype(np.float32))
-    xn = torch.from_numpy(rng.random((B, K, 2)).astype(np.float32))
+    nt = torch.from_numpy(rng.integers(0, 45, size=(B, N)).astype(np.int64))
+    attr = torch.from_numpy(rng.random((B, N, 3)).astype(np.float32))
+    xnet = torch.from_numpy(rng.random((B, K, 2)).astype(np.float32))
     adj = torch.from_numpy((rng.random((B, N, K)) > 0.7).astype(np.float32))
     nm = torch.ones((B, N), dtype=torch.bool) if node_mask is None else node_mask
     km = torch.ones((B, K), dtype=torch.bool) if net_mask is None else net_mask
-    return xc, xn, adj, nm, km
+    return nt, attr, xnet, adj, nm, km
+
+
+def _vgae_small(**kw):
+    cfg = dict(type_dim=8, slot_enc_dim=8, attr_dim=3, n_dim=2, hidden=8,
+               z_dim=128, dec_dim=8, slot_dim=8, n_slots=16, k_slots=16)
+    cfg.update(kw)
+    return GlobalBipartiteVGAE(**cfg)
 
 
 def test_global_vgae_fixed_z_and_shapes():
-    m = GlobalBipartiteVGAE(c_dim=48, n_dim=2, hidden=8, z_dim=128, dec_dim=8,
-                            slot_dim=8, n_slots=16, k_slots=16)
+    m = _vgae_small()
     m.eval()
-    xc, xn, adj, nm, km = _vgae_batch(B=2, N=4, K=3)
-    out = m(xc, xn, adj, nm, km, sample=False)
+    nt, attr, xnet, adj, nm, km = _vgae_batch(B=2, N=4, K=3)
+    out = m(nt, attr, xnet, adj, nm, km, sample=False)
     assert out["z"].shape == (2, 128)
     assert out["mu"].shape == (2, 128) and out["lv"].shape == (2, 128)
     assert out["logits"].shape == (2, 4, 3)
     assert out["edge_mask"].shape == (2, 4, 3)
     assert torch.isfinite(out["logits"]).all()
     assert torch.allclose(out["z"], out["mu"])
-    z = m.encode_z(xc, xn, adj, nm, km)
+    z = m.encode_z(nt, attr, xnet, adj, nm, km)
     assert z.shape == (2, 128) and torch.allclose(z, out["mu"])
     kl = kl_gaussian(out["mu"], out["lv"])
     assert kl.shape == (2,) and torch.isfinite(kl).all()
-    # KL 在 mu=0, lv=0 时为 0
     assert torch.allclose(kl_gaussian(torch.zeros_like(out["mu"]),
                                       torch.zeros_like(out["lv"])), torch.zeros(2), atol=1e-6)
-    # train 重参数化后 z != mu（随机）
     m.train()
-    out_t = m(xc, xn, adj, nm, km)
+    out_t = m(nt, attr, xnet, adj, nm, km)
     assert out_t["z"].shape == (2, 128)
 
 
-def test_global_vgae_fixed_z_independent_of_node_count_and_padding():
-    m = GlobalBipartiteVGAE(c_dim=48, n_dim=2, hidden=8, z_dim=128, dec_dim=8,
-                            slot_dim=8, n_slots=16, k_slots=16)
+def test_global_vgae_type_embedding_and_slot_inputs():
+    """VGAE 输入不再 one-hot45：离散 type 走 embedding8；encoder/decoder 各自 slot 表。"""
+    m = _vgae_small()
     m.eval()
-    # 同一板：N=2,K=2；padding 到 N=4,K=3，新增行/列 mask=0 且输入/邻接 0
-    xc = torch.randn((1, 2, 48))
-    xn = torch.randn((1, 2, 2))
+    nt, attr, xnet, adj, nm, km = _vgae_batch(B=1, N=3, K=2, seed=4)
+    assert tuple(m.type_emb.weight.shape) == (45, 8)
+    assert tuple(m.enc_slot_c.weight.shape) == (16, 8)
+    assert tuple(m.enc_slot_n.weight.shape) == (16, 8)
+    assert tuple(m.slot_c.weight.shape) == (16, 8)
+    assert tuple(m.slot_n.weight.shape) == (16, 8)
+    with torch.no_grad():
+        z0 = m.encode_z(nt, attr, xnet, adj, nm, km)
+        nt2 = nt.clone(); nt2[0, 0] = (int(nt[0, 0]) + 1) % 45
+        z_type = m.encode_z(nt2, attr, xnet, adj, nm, km)
+        attr2 = attr.clone(); attr2[0, 0, 0] += 0.1
+        z_attr = m.encode_z(nt, attr2, xnet, adj, nm, km)
+        # encoder slot identity：同一板节点置换（连同 adj/attr/type）会改变 z_g
+        perm = torch.tensor([2, 0, 1])
+        z_perm = m.encode_z(nt[:, perm], attr[:, perm], xnet, adj[:, perm], nm, km)
+    assert not torch.allclose(z0, z_type)
+    assert not torch.allclose(z0, z_attr)
+    assert not torch.allclose(z0, z_perm)
+    # 配置记录新的 arch/type_dim/slot_enc_dim
+    assert m.cfg["arch"] == "global_fixedz_v2"
+    assert m.cfg["type_dim"] == 8 and m.cfg["slot_enc_dim"] == 8
+
+
+def test_global_vgae_fixed_z_independent_of_node_count_and_padding():
+    m = _vgae_small()
+    m.eval()
+    nt = torch.tensor([[3, 8]], dtype=torch.long)
+    attr = torch.randn((1, 2, 3))
+    xnet = torch.randn((1, 2, 2))
     adj = torch.tensor([[[1., 0.], [0., 1.]]])
     nm = torch.ones((1, 2), dtype=torch.bool)
     km = torch.ones((1, 2), dtype=torch.bool)
     with torch.no_grad():
-        o_small = m(xc, xn, adj, nm, km, sample=False)
-        xc_b = torch.zeros((1, 4, 48)); xc_b[:, :2] = xc
-        xn_b = torch.zeros((1, 3, 2)); xn_b[:, :2] = xn
+        o_small = m(nt, attr, xnet, adj, nm, km, sample=False)
+        nt_b = torch.zeros((1, 4), dtype=torch.long); nt_b[:, :2] = nt
+        attr_b = torch.zeros((1, 4, 3)); attr_b[:, :2] = attr
+        xnet_b = torch.zeros((1, 3, 2)); xnet_b[:, :2] = xnet
         adj_b = torch.zeros((1, 4, 3)); adj_b[:, :2, :2] = adj
         nm_b = torch.tensor([[1, 1, 0, 0]], dtype=torch.bool)
         km_b = torch.tensor([[1, 1, 0]], dtype=torch.bool)
-        o_big = m(xc_b, xn_b, adj_b, nm_b, km_b, sample=False)
+        o_big = m(nt_b, attr_b, xnet_b, adj_b, nm_b, km_b, sample=False)
     assert o_big["z"].shape == o_small["z"].shape == (1, 128)
     assert torch.allclose(o_small["z"], o_big["z"], atol=1e-5)
     assert torch.allclose(o_small["logits"], o_big["logits"][:, :2, :2], atol=1e-5)
-    # 不同 N/K 的两块板输出同一个固定 128 维形状
-    xc2, xn2, adj2, nm2, km2 = _vgae_batch(B=2, N=5, K=4)
-    assert m(xc2, xn2, adj2, nm2, km2, sample=False)["z"].shape == (2, 128)
+    nt2, attr2, xnet2, adj2, nm2, km2 = _vgae_batch(B=2, N=5, K=4)
+    assert m(nt2, attr2, xnet2, adj2, nm2, km2, sample=False)["z"].shape == (2, 128)
 
 
 def test_global_vgae_mask_and_k0_cases():
-    m = GlobalBipartiteVGAE(c_dim=48, n_dim=2, hidden=8, z_dim=128, dec_dim=8,
-                            slot_dim=8, n_slots=16, k_slots=16)
+    m = _vgae_small()
     m.eval()
-    # net 全 padding（K=0）：不产生 NaN，z 仍为 128，logits 形状 (B,N,0)
-    xc = torch.randn((1, 2, 48))
-    xn = torch.zeros((1, 0, 2))
+    nt = torch.tensor([[1, 2]], dtype=torch.long)
+    attr = torch.randn((1, 2, 3))
+    xnet = torch.zeros((1, 0, 2))
     adj = torch.zeros((1, 2, 0))
     nm = torch.ones((1, 2), dtype=torch.bool)
     km = torch.zeros((1, 0), dtype=torch.bool)
-    out = m(xc, xn, adj, nm, km, sample=False)
+    out = m(nt, attr, xnet, adj, nm, km, sample=False)
     assert out["z"].shape == (1, 128) and torch.isfinite(out["z"]).all()
     assert out["logits"].shape == (1, 2, 0)
-    # 全 mask 侧 pooling 不 NaN
-    xc2, xn2, adj2, nm2, km2 = _vgae_batch(B=1, N=2, K=2)
+    nt2, attr2, xnet2, adj2, nm2, km2 = _vgae_batch(B=1, N=2, K=2)
     nm2[:] = False
-    out2 = m(xc2, xn2, adj2, nm2, km2, sample=False)
+    out2 = m(nt2, attr2, xnet2, adj2, nm2, km2, sample=False)
     assert torch.isfinite(out2["z"]).all()
 
 
@@ -298,8 +328,13 @@ def test_vgae_global_load_record_ignores_expert_net(tmp_path):
     assert r1 is not None and r2 is not None
     for a, b in zip(r1, r2):
         assert np.array_equal(a, b)
-    xc, xn, G = r1
-    assert xc.shape == (3, 48) and xn.shape == (2, 2) and G.shape == (3, 2)
+    nt, attr, xn, G = r1
+    assert nt.shape == (3,) and nt.dtype == np.int64 and nt.tolist() == [0, 10, 20]
+    assert attr.shape == (3, 3)
+    assert np.allclose(attr[:, 0], np.asarray([1.0, 2.0, 3.0]) / 100.0)
+    assert np.allclose(attr[:, 1], np.asarray([2.0, 3.0, 4.0]) / 50.0)
+    assert np.allclose(attr[:, 2], 1.0)
+    assert xn.shape == (2, 2) and G.shape == (3, 2)
     # 静态 net 特征只由 pad 数/G 度决定
     assert np.allclose(xn[:, 0], np.log1p(np.asarray([2, 1], dtype=np.float32)))
     assert np.allclose(xn[:, 1], np.log1p(np.asarray([2, 2], dtype=np.float32)))

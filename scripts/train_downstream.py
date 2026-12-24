@@ -450,13 +450,18 @@ class WorkerState:
         if bd.K == 0 or bd.N == 0:
             z = np.zeros((dim,), dtype=np.float32)
         else:
-            xc = torch.from_numpy(bd.node_static48)[None]
-            xn = torch.from_numpy(bd.net_static2)[None]
+            nt = torch.from_numpy(bd.node_type.astype(np.int64))[None]
+            attr = np.stack([
+                bd.node_w.astype(np.float32),
+                bd.node_h.astype(np.float32),
+                bd.node_movable.astype(np.float32)], axis=1).astype(np.float32)
+            attr_t = torch.from_numpy(attr)[None]
+            xnet = torch.from_numpy(bd.net_static2.astype(np.float32))[None]
             adj = torch.from_numpy(bd.G.astype(np.float32))[None]
             nm = torch.ones((1, bd.N), dtype=torch.bool)
             km = torch.ones((1, bd.K), dtype=torch.bool)
             with torch.no_grad():
-                z = self._field_g_model.encode_z(xc, xn, adj, nm, km)[0].cpu().numpy().astype(np.float32)
+                z = self._field_g_model.encode_z(nt, attr_t, xnet, adj, nm, km)[0].cpu().numpy().astype(np.float32)
         bd._graph_cache["field_vgae_z"] = z
         return z
 

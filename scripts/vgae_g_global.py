@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """固定 128 维图级瓶颈的二分图 VGAE 预训练（只编码静态 G 字段）。
 
-输入：`result/x_all_packed/boards` 的 fixed-slot x（只读取静态字段）：
+输入：`result/x_all_packed/boards`（或 raw x）的静态字段：
   - G 关联矩阵（component × signal net，0/1）；
-  - component 静态属性 48：type one-hot(45) + w_norm + h_norm + is_movable；
-  - net 静态属性 2：log1p(net_total pads), log1p(net_deg)（**不使用 expert_net bbox**）。
+  - component: node_type_id → learnable embedding8（不使用 one-hot45）
+    + encoder slot embedding8 + node_attr3 (w_mm/L, h_mm/H, movable) = 19 维；
+  - net: 静态 2 维 [log1p(net_total pads), log1p(net_deg)] + encoder slot embedding8 = 10 维；
+  - 不使用 expert_net bbox / 动态 node_state / 当前 net_array / spatial。
 输出：result/vgae_g_global/{model.pt, report.json, test_predictions.npz, history.json}
 下游：把 `z_g`（128 维）作为 G 字段输出，接统一 field 分类器接口（`--backbone field --g-encoder vgae`）。
 
@@ -33,7 +35,6 @@ if ROOT not in sys.path:
 from utils.vgae_global_model import (  # noqa: E402
     DEFAULT_CFG, GlobalBipartiteVGAE, kl_gaussian)
 
-TYPE_N = 45
 
 
 def roc_auc_ap(y: np.ndarray, s: np.ndarray) -> Tuple[float, float]:
@@ -55,8 +56,8 @@ def roc_auc_ap(y: np.ndarray, s: np.ndarray) -> Tuple[float, float]:
     return float(auc), ap
 
 
-def _load_record(path: str) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """从 raw/packed x 读静态 G/属性 → (Xc[N,48], Xn[K,2], G[N,K] bool)；K=0 返回 None。"""
+def _load_record(path: str) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """从 raw/packed x 读静态 G/属性 → (node_type_id[N] int64, node_attr[N,3], Xn[K,2], G[N,K])；K=0 返回 None。"""
     with np.load(path, allow_pickle=False) as z:
         if "node_mask" in z.files:
             n = int(np.asarray(z["node_mask"]).sum())
@@ -77,9 +78,7 @@ def _load_record(path: str) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray
             w = np.asarray(z["node_w_norm"][:n], dtype=np.float32)
             h = np.asarray(z["node_h_norm"][:n], dtype=np.float32)
         mv = np.asarray(z["node_is_movable"][:n], dtype=np.float32)
-        oh = np.zeros((n, TYPE_N), dtype=np.float32)
-        oh[np.arange(n), np.clip(nt, 0, TYPE_N - 1)] = 1.0
-        xc = np.concatenate([oh, w[:, None], h[:, None], mv[:, None]], axis=1)
+        attr = np.stack([w, h, mv], axis=1).astype(np.float32)   # (N,3), no one-hot45
         if "G" in z.files:
             G = np.asarray(z["G"][:n, :k], dtype=np.bool_)
         else:
@@ -97,10 +96,10 @@ def _load_record(path: str) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray
         net_total = np.bincount(pad_net, minlength=k).astype(np.float32)
         net_deg = G.sum(axis=0).astype(np.float32)
         xn = np.stack([np.log1p(net_total), np.log1p(net_deg)], axis=1).astype(np.float32)
-        return xc, xn, G
+        return nt, attr, xn, G
 
 
-def _load_group(src: str, names: Sequence[str]) -> Tuple[List[Tuple[np.ndarray, np.ndarray, np.ndarray]], List[str]]:
+def _load_group(src: str, names: Sequence[str]) -> Tuple[List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], List[str]]:
     recs = []
     skipped: List[str] = []
     for b in names:
@@ -115,25 +114,27 @@ def _load_group(src: str, names: Sequence[str]) -> Tuple[List[Tuple[np.ndarray, 
     return recs, skipped
 
 
-def _collate(records: List[Tuple[np.ndarray, np.ndarray, np.ndarray]]
-             ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def _collate(records: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
+             ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     B = len(records)
     Nmax = max(r[0].shape[0] for r in records)
-    Kmax = max(r[1].shape[0] for r in records)
-    xc = np.zeros((B, Nmax, TYPE_N + 3), dtype=np.float32)
+    Kmax = max(r[2].shape[0] for r in records)
+    nt = np.zeros((B, Nmax), dtype=np.int64)
+    attr = np.zeros((B, Nmax, 3), dtype=np.float32)
     xn = np.zeros((B, Kmax, 2), dtype=np.float32)
     adj = np.zeros((B, Nmax, Kmax), dtype=np.float32)
     nm = np.zeros((B, Nmax), dtype=np.bool_)
     km = np.zeros((B, Kmax), dtype=np.bool_)
-    for i, (c, nf, g) in enumerate(records):
-        n, k = c.shape[0], nf.shape[0]
-        xc[i, :n] = c
+    for i, (t, a, nf, g) in enumerate(records):
+        n, k = t.shape[0], nf.shape[0]
+        nt[i, :n] = t
+        attr[i, :n] = a
         xn[i, :k] = nf
         adj[i, :n, :k] = g
         nm[i, :n] = True
         km[i, :k] = True
-    return (torch.from_numpy(xc), torch.from_numpy(xn), torch.from_numpy(adj),
-            torch.from_numpy(nm), torch.from_numpy(km))
+    return (torch.from_numpy(nt), torch.from_numpy(attr), torch.from_numpy(xn),
+            torch.from_numpy(adj), torch.from_numpy(nm), torch.from_numpy(km))
 
 
 @torch.no_grad()
@@ -143,8 +144,8 @@ def _eval_group(model: nn.Module, records, batch_size: int, device: torch.device
     losses, ys, ss = [], [], []
     for i in range(0, len(records), batch_size):
         recs = records[i:i + batch_size]
-        xc, xn, adj, nm, km = [t.to(device) for t in _collate(recs)]
-        out = model(xc, xn, adj, nm, km, sample=False)
+        nt, attr, xn, adj, nm, km = [t.to(device) for t in _collate(recs)]
+        out = model(nt, attr, xn, adj, nm, km, sample=False)
         mask = out["edge_mask"]
         yy = adj[mask]
         ll = out["logits"][mask]
@@ -189,6 +190,10 @@ def main() -> int:
     ap.add_argument("--dec-dim", type=int, default=32)
     ap.add_argument("--n-slots", type=int, default=1024)
     ap.add_argument("--k-slots", type=int, default=512)
+    ap.add_argument("--type-dim", type=int, default=8,
+                    help="component node_type_id embedding 维（替代 one-hot45）")
+    ap.add_argument("--slot-enc-dim", type=int, default=8,
+                    help="encoder slot/instance embedding 维（与 decoder slot16 独立）")
     ap.add_argument("--seed", type=int, default=20261212)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--min-free-gb", type=float, default=0.0)
@@ -240,7 +245,8 @@ def main() -> int:
     cfg_model = dict(DEFAULT_CFG)
     cfg_model.update({"hidden": args.hidden, "z_dim": args.z_dim,
                       "dec_dim": args.dec_dim, "n_slots": args.n_slots,
-                      "k_slots": args.k_slots})
+                      "k_slots": args.k_slots, "type_dim": args.type_dim,
+                      "slot_enc_dim": args.slot_enc_dim})
     model = GlobalBipartiteVGAE.from_config(cfg_model).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"device={device} arch={cfg_model['arch']} z_dim={cfg_model['z_dim']} "
@@ -264,8 +270,8 @@ def main() -> int:
             buf.append(loaded["train"][idx])
             if len(buf) < args.batch_size:
                 continue
-            xc, xn, adj, nm, km = [t.to(device) for t in _collate(buf)]
-            mo = model(xc, xn, adj, nm, km)
+            nt, attr, xn, adj, nm, km = [t.to(device) for t in _collate(buf)]
+            mo = model(nt, attr, xn, adj, nm, km)
             mask = mo["edge_mask"]
             y = adj[mask]
             pw = torch.tensor([max(1.0, (mask.sum().item() - y.sum().item())
@@ -279,8 +285,8 @@ def main() -> int:
             losses.append(float(loss.item()))
             buf = []
         if buf:
-            xc, xn, adj, nm, km = [t.to(device) for t in _collate(buf)]
-            mo = model(xc, xn, adj, nm, km)
+            nt, attr, xn, adj, nm, km = [t.to(device) for t in _collate(buf)]
+            mo = model(nt, attr, xn, adj, nm, km)
             mask = mo["edge_mask"]
             y = adj[mask]
             pw = torch.tensor([max(1.0, (mask.sum().item() - y.sum().item())
