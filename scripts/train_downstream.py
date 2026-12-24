@@ -1646,6 +1646,7 @@ def _write_readme(out: str, cfg: Dict[str, Any], results: Dict[str, Any]) -> Non
         "## 配置摘要",
         "",
         f"- backbone: `{cfg.get('backbone', 'multi')}`；g_encoder={cfg.get('g_encoder')}；"
+        f"cov_encoder={cfg.get('cov_encoder')} (ckpt={cfg.get('cov_ckpt')})；"
         f"field_mode={cfg.get('field_mode')}；zero_fields={cfg.get('zero_fields')}；"
         f"graph_branch: `{cfg['graph_branch']}` (graph_dim={cfg['graph_dim']}, ckpt={cfg.get('graph_ckpt')})",
         f"- sampling: `{cfg['sampling']}`（正负同进度 m/N；matched_progress 下正样本随机保留 m 个，负样本为负轨迹前缀 m 步）",
@@ -1690,10 +1691,14 @@ def main() -> int:
                     help="field=标准预处理+字段encoder(128)+统一MLP头（新标准）；multi/raw_x 为旧版兼容")
     ap.add_argument("--g-encoder", choices=["baseline", "vgae"], default="baseline",
                     help="field backbone 的 G 字段 encoder：baseline=行/列MLP；vgae=固定128维VGAE z_g")
+    ap.add_argument("--cov-encoder", choices=["baseline", "pca"], default="baseline",
+                    help="sp_cov (net_coverage) 字段 encoder：baseline=CNN；pca=全局 SVD/PCA(128)")
+    ap.add_argument("--cov-ckpt", default=None,
+                    help="cov_encoder=pca 的 checkpoint（默认 result/coverage_pca/model.pt）")
     ap.add_argument("--field-mode", choices=["all", "g_only"], default="all",
                     help="all=全部字段（G+剩余x）；g_only=仅 G 字段输出，其余字段占位置零")
     ap.add_argument("--zero-fields", nargs="*", default=None,
-                    choices=["node", "pad", "net", "g", "spatial", "board"],
+                    choices=["node", "pad", "net", "g", "sp_occ", "sp_cov", "sp_center", "sp_coarse", "board"],
                     help="额外整段置零消融的字段（保持分类器输入维度不变）")
     ap.add_argument("--raw-n-slots", type=int, default=1024)
     ap.add_argument("--raw-m-slots", type=int, default=4096)
@@ -1749,6 +1754,7 @@ def main() -> int:
     os.makedirs(out, exist_ok=True)
 
     backbone = args.backbone
+    cov_ckpt = None
     if backbone == "field":
         graph_branch = "none"
         graph_dim = 0
@@ -1760,6 +1766,12 @@ def main() -> int:
                 print(f"g_encoder=vgae 需要 VGAE checkpoint：{graph_ckpt}")
                 return 2
             graph_dim = 128
+        if args.cov_encoder == "pca":
+            cov_ckpt = args.cov_ckpt or os.path.join("result", "coverage_pca", "model.pt")
+            cov_ckpt = os.path.abspath(cov_ckpt)
+            if not os.path.isfile(cov_ckpt):
+                print(f"cov_encoder=pca 需要 coverage PCA checkpoint：{cov_ckpt}")
+                return 2
     elif backbone == "raw_x":
         graph_branch = "none"
         graph_ckpt = None
@@ -1798,7 +1810,8 @@ def main() -> int:
     cfg: Dict[str, Any] = {
         "x_dir": x_dir, "traj_dir": traj_dir, "split_file": split_file,
         "backbone": backbone,
-        "g_encoder": args.g_encoder, "field_mode": args.field_mode,
+        "g_encoder": args.g_encoder, "cov_encoder": args.cov_encoder,
+        "cov_ckpt": cov_ckpt, "field_mode": args.field_mode,
         "zero_fields": sorted(set(args.zero_fields or [])),
         "raw_n_slots": int(args.raw_n_slots), "raw_m_slots": int(args.raw_m_slots),
         "raw_k_slots": int(args.raw_k_slots),
@@ -1830,15 +1843,23 @@ def main() -> int:
     elif backbone == "field":
         model_cfg = {
             "backbone": "field", "g_encoder": args.g_encoder,
+            "cov_encoder": args.cov_encoder, "cov_ckpt": cov_ckpt,
             "field_mode": args.field_mode,
             "zero_fields": sorted(set(args.zero_fields or [])),
             "field_dim": 128,
-            "field_encoders": ["node", "pad", "net", "g", "spatial"],
+            "field_encoders": ["node", "pad", "net", "g", "sp_occ", "sp_cov", "sp_center", "sp_coarse"],
             "node_input": "type_emb8 + slot_emb8(独立实例身份) + w/h/movable + node_state9 = 28/node",
+            "spatial_fields": {
+                "sp_occ": "fine[0] CNN(1→16→32→64, pool2x2)→Linear256→128",
+                "sp_cov": ("baseline CNN on fine[1]" if args.cov_encoder == "baseline"
+                           else "global SVD/PCA net_coverage scores 128 (frozen basis)"),
+                "sp_center": "fine[2] CNN(1→16→32→64, pool2x2)→Linear256→128",
+                "sp_coarse": "coarse 20×20 flatten 400 → MLP(128→128)→128",
+            },
             "direct_fields": {"board": 2},
             "g_baseline": "masked row/col linear(32)+mean/max pool ->128",
             "g_vgae": "Global fixed z_g 128 (replaces G field output)",
-            "head": "MLP((5*128+2=642)->128->64->1), dropout0.1, 1 logit BCE",
+            "head": "MLP((8*128+2=1026)->128->64->1), dropout0.1, 1 logit BCE",
             "no_expert_net": True,
         }
     else:
@@ -1851,7 +1872,8 @@ def main() -> int:
     config.update({
         "x_dir": x_dir, "traj_dir": traj_dir, "split_file": split_file,
         "out": out, "backbone": backbone, "graph_branch": graph_branch,
-        "g_encoder": args.g_encoder, "field_mode": args.field_mode,
+        "g_encoder": args.g_encoder, "cov_encoder": args.cov_encoder,
+        "cov_ckpt": cov_ckpt, "field_mode": args.field_mode,
         "zero_fields": sorted(set(args.zero_fields or [])),
         "graph_ckpt": graph_ckpt, "graph_dim": graph_dim,
         "model": model_cfg,
@@ -1880,7 +1902,8 @@ def main() -> int:
     elif backbone == "field":
         from utils.field_downstream_model import FieldBaselineModel
         model = FieldBaselineModel(
-            g_encoder=args.g_encoder, field_mode=args.field_mode,
+            g_encoder=args.g_encoder, cov_encoder=args.cov_encoder, cov_ckpt=cov_ckpt,
+            field_mode=args.field_mode,
             zero_fields=args.zero_fields or [],
             n_slots=int(args.raw_n_slots), m_slots=int(args.raw_m_slots),
             k_slots=int(args.raw_k_slots), field_dim=128).to(device)
@@ -1888,7 +1911,8 @@ def main() -> int:
         model = DownstreamModel(node_dim).to(device)
     n_params = int(sum(p.numel() for p in model.parameters()))
     print(f"device={device} backbone={backbone} g_encoder={args.g_encoder} "
-          f"field_mode={args.field_mode} graph_branch={graph_branch} graph_dim={graph_dim} "
+          f"cov_encoder={args.cov_encoder} field_mode={args.field_mode} "
+          f"graph_branch={graph_branch} graph_dim={graph_dim} "
           f"node_dim={node_dim} params={n_params} sampling={args.sampling}")
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
@@ -2077,6 +2101,7 @@ def main() -> int:
     _write_json(os.path.join(out, "train", "history.json"), history)
     torch.save({"state_dict": model.state_dict(),
                 "config": {"backbone": backbone, "g_encoder": args.g_encoder,
+                           "cov_encoder": args.cov_encoder, "cov_ckpt": cov_ckpt,
                            "field_mode": args.field_mode,
                            "zero_fields": sorted(set(args.zero_fields or [])),
                            "node_dim": node_dim, "graph_dim": graph_dim,

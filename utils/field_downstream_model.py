@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
@@ -25,7 +26,7 @@ FIELD_DIM = 128
 GRID = 200
 COARSE = 20
 
-FIELD_NAMES = ("node", "pad", "net", "g", "spatial", "board")
+FIELD_NAMES = ("node", "pad", "net", "g", "sp_occ", "sp_cov", "sp_center", "sp_coarse", "board")
 
 
 def _masked_mean_max(h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -151,25 +152,83 @@ class GFieldBaselineEncoder(nn.Module):
         return self.proj(torch.cat([pr, pc], dim=1))
 
 
-class SpatialFieldEncoder(nn.Module):
-    """spatial_fine (3×200×200) + spatial_coarse (1×20×20) → 128）。"""
+class FineSpatialFieldEncoder(nn.Module):
+    """单个 200×200 fine 通道（1×200×200）→ 128-d 字段编码器（baseline CNN）。"""
+
+    def __init__(self, channel: int, out_dim: int = FIELD_DIM):
+        super().__init__()
+        self.channel = int(channel)
+        self.conv = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=5, stride=4, padding=2), nn.ReLU(),
+            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1), nn.ReLU(),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1), nn.ReLU(),
+            nn.AdaptiveAvgPool2d((2, 2)),          # 64*2*2 = 256
+        )
+        self.head = nn.Sequential(nn.Flatten(), nn.Linear(64 * 4, 128), nn.ReLU())
+        self.proj = nn.Identity() if out_dim == 128 else nn.Linear(128, out_dim)
+
+    def forward(self, b: Dict[str, Any]) -> torch.Tensor:
+        x = b["spatial_fine"][:, self.channel:self.channel + 1].float()
+        return self.proj(self.head(self.conv(x)))
+
+
+class CoarseSpatialFieldEncoder(nn.Module):
+    """spatial_coarse (1×20×20=400) → 128-d 字段编码器。"""
 
     def __init__(self, out_dim: int = FIELD_DIM):
         super().__init__()
-        self.fine = nn.Sequential(
-            nn.Conv2d(3, 16, kernel_size=5, stride=4, padding=2), nn.ReLU(),
-            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1), nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1), nn.ReLU(),
-            nn.AdaptiveAvgPool2d((3, 3)),          # 64*3*3 = 576
-        )
-        self.coarse = nn.Sequential(
-            nn.Flatten(), nn.Linear(COARSE * COARSE, 64), nn.ReLU())
-        self.head = nn.Sequential(nn.Linear(576 + 64, out_dim), nn.ReLU())
+        self.net = nn.Sequential(
+            nn.Flatten(), nn.Linear(COARSE * COARSE, 128), nn.ReLU(),
+            nn.Linear(128, 128), nn.ReLU())
+        self.proj = nn.Identity() if out_dim == 128 else nn.Linear(128, out_dim)
 
     def forward(self, b: Dict[str, Any]) -> torch.Tensor:
-        f = self.fine(b["spatial_fine"]).flatten(1)
-        c = self.coarse(b["spatial_coarse"])
-        return self.head(torch.cat([f, c], dim=1))
+        return self.proj(self.net(b["spatial_coarse"].float()))
+
+
+class CoveragePCAEncoder(nn.Module):
+    """net_coverage 的全局 SVD/PCA 编码器（固定基，输出 128-d scores）。
+
+    输入：spatial_fine[:, 1] (B,1,200,200) 展平为 40000-d；
+    投影：z = ((x - pca_mean) @ components.T) / score_scale（全局标量，避免逐主成分白化放大尾部噪声）；
+    PCA 基从 checkpoint 载入（冻结，不参与训练），与 VGAE 的 G 字段替换方式类似。
+    """
+
+    def __init__(self, ckpt_path: str, out_dim: int = FIELD_DIM):
+        super().__init__()
+        if not ckpt_path or not os.path.isfile(ckpt_path):
+            raise FileNotFoundError(f"cov_encoder=pca 需要有效的 --cov-ckpt：{ckpt_path}")
+        blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if not isinstance(blob, dict) or "mean" not in blob or "components" not in blob:
+            raise ValueError(f"coverage PCA checkpoint 格式不符（需 mean+components）：{ckpt_path}")
+        mean = torch.as_tensor(blob["mean"], dtype=torch.float32).reshape(-1)
+        comps = torch.as_tensor(blob["components"], dtype=torch.float32)
+        if comps.ndim != 2 or comps.shape[1] != GRID * GRID or mean.numel() != GRID * GRID:
+            raise ValueError(f"coverage PCA 形状不符：mean={tuple(mean.shape)} comps={tuple(comps.shape)}")
+        if comps.shape[0] != int(out_dim):
+            raise ValueError(f"coverage PCA 输出维 {comps.shape[0]} ≠ field_dim {out_dim}")
+        if "score_scale" in blob:
+            scale_s = blob["score_scale"]
+        elif "whiten_scale" in blob:   # 旧格式兼容（per-component）
+            scale_s = blob["whiten_scale"]
+        else:
+            scale_s = 1.0
+        scale = torch.as_tensor(scale_s, dtype=torch.float32).reshape(-1)
+        if scale.numel() == 1:
+            scale = scale.expand(comps.shape[0]).clone()
+        if scale.numel() != comps.shape[0]:
+            raise ValueError("score_scale / whiten_scale 与 components 不符")
+        # 固定基：不进 state_dict（best.pt 保持小），加载模型时由 config 里的 cov_ckpt 提供
+        self.register_buffer("pca_mean", mean, persistent=False)
+        self.register_buffer("pca_components", comps, persistent=False)
+        self.register_buffer("score_scale", scale.clamp(min=1e-8), persistent=False)
+        self.ckpt_path = ckpt_path
+        self.out_dim = int(out_dim)
+
+    def forward(self, b: Dict[str, Any]) -> torch.Tensor:
+        x = b["spatial_fine"][:, 1].reshape(b["spatial_fine"].shape[0], -1).to(torch.float32)
+        z = (x - self.pca_mean) @ self.pca_components.T
+        return z / self.score_scale
 
 
 class FieldBaselineModel(nn.Module):
@@ -184,12 +243,15 @@ class FieldBaselineModel(nn.Module):
       hidden: 分类 MLP 隐藏宽度
     """
 
-    def __init__(self, g_encoder: str = "baseline", field_mode: str = "all",
+    def __init__(self, g_encoder: str = "baseline", cov_encoder: str = "baseline",
+                 cov_ckpt: Optional[str] = None, field_mode: str = "all",
                  zero_fields: Optional[Sequence[str]] = None,
                  n_slots: int = 1024, m_slots: int = 4096, k_slots: int = 512,
                  field_dim: int = FIELD_DIM, hidden: Tuple[int, int] = (128, 64)):
         super().__init__()
         self.g_encoder = str(g_encoder)
+        self.cov_encoder = str(cov_encoder)
+        self.cov_ckpt = cov_ckpt
         self.field_mode = str(field_mode)
         self.zero_fields = set(str(x) for x in (zero_fields or []))
         bad = self.zero_fields - set(FIELD_NAMES)
@@ -197,6 +259,8 @@ class FieldBaselineModel(nn.Module):
             raise ValueError(f"未知 zero_fields: {sorted(bad)}")
         if self.g_encoder not in ("baseline", "vgae"):
             raise ValueError(f"未知 g_encoder: {self.g_encoder}")
+        if self.cov_encoder not in ("baseline", "pca"):
+            raise ValueError(f"未知 cov_encoder: {self.cov_encoder}")
         if self.field_mode not in ("all", "g_only"):
             raise ValueError(f"未知 field_mode: {self.field_mode}")
         self.field_dim = int(field_dim)
@@ -208,9 +272,13 @@ class FieldBaselineModel(nn.Module):
         self.enc_net = NetFieldEncoder(self.field_dim)
         self.enc_g = (GFieldBaselineEncoder(self.n_slots, self.k_slots, self.field_dim)
                       if self.g_encoder == "baseline" else None)
-        self.enc_spatial = SpatialFieldEncoder(self.field_dim)
-        # node/pad/net/G/spatial 各 field_dim + board 2 直接接入
-        self.input_dim = 5 * self.field_dim + 2
+        self.enc_occ = FineSpatialFieldEncoder(0, self.field_dim)
+        self.enc_center = FineSpatialFieldEncoder(2, self.field_dim)
+        self.enc_cov = (CoveragePCAEncoder(cov_ckpt, self.field_dim)
+                        if self.cov_encoder == "pca" else FineSpatialFieldEncoder(1, self.field_dim))
+        self.enc_coarse = CoarseSpatialFieldEncoder(self.field_dim)
+        # node/pad/net/G + 4 个 spatial 子字段 各 field_dim + board 2 直接接入
+        self.input_dim = 8 * self.field_dim + 2
         h1, h2 = int(hidden[0]), int(hidden[1])
         self.head = nn.Sequential(
             nn.Linear(self.input_dim, h1), nn.ReLU(), nn.Dropout(0.1),
@@ -230,7 +298,10 @@ class FieldBaselineModel(nn.Module):
             "pad": self.enc_pad(b),
             "net": self.enc_net(b),
             "g": g,
-            "spatial": self.enc_spatial(b),
+            "sp_occ": self.enc_occ(b),
+            "sp_cov": self.enc_cov(b),
+            "sp_center": self.enc_center(b),
+            "sp_coarse": self.enc_coarse(b),
             "board": b["board"],                   # 定长 2 维，<10 直接接入
         }
         zero = set(self.zero_fields)

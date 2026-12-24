@@ -21,6 +21,7 @@ from utils.field_downstream_model import (  # noqa: E402
 from utils.vgae_global_model import (  # noqa: E402
     GlobalBipartiteVGAE, kl_gaussian)
 import vgae_g_global as vg  # noqa: E402
+import fit_coverage_pca as fp  # noqa: E402
 
 
 def _field_batch(B=2, N=3, M=4, K=2, seed=0):
@@ -48,10 +49,10 @@ def test_field_encoders_and_classifier_shapes():
     m = FieldBaselineModel(g_encoder="baseline", field_mode="all")
     outs = m.field_outputs(_field_batch())
     assert set(outs) == set(FIELD_NAMES)
-    for n in ("node", "pad", "net", "g", "spatial"):
+    for n in ("node", "pad", "net", "g", "sp_occ", "sp_cov", "sp_center", "sp_coarse"):
         assert outs[n].shape == (2, FIELD_DIM)
     assert outs["board"].shape == (2, 2)          # <10 维直接接入
-    assert m.input_dim == 5 * FIELD_DIM + 2 == 642
+    assert m.input_dim == 8 * FIELD_DIM + 2 == 1026
     logits = m(_field_batch())
     assert logits.shape == (2,) and torch.isfinite(logits).all()
 
@@ -83,7 +84,7 @@ def test_field_g_only_is_pure_g_and_zero_fields_keep_dim():
     oz = m_zero.field_outputs(b1)
     for k in ("node", "pad", "g"):
         assert torch.count_nonzero(oz[k]) == 0
-    assert m_zero.input_dim == 642
+    assert m_zero.input_dim == 1026
     with torch.no_grad():
         assert torch.isfinite(m_zero(b1)).all()
 
@@ -169,6 +170,56 @@ def test_node_type_embedding_and_slot_identity():
         # slot table 真参与计算（置零后互换不再改变输出）
         enc.slot_emb.weight.data.zero_()
         assert torch.allclose(enc(base()), enc(bs), atol=1e-6)
+
+
+def test_coverage_pca_encoder_interface(tmp_path):
+    """sp_cov 可切换为冻结的全局 PCA 编码器：输出 128-d，投影公式与训练一致。"""
+    torch.manual_seed(1)
+    mean = torch.zeros(40000, dtype=torch.float32)
+    comps = (torch.randn(128, 40000) * 0.01).to(torch.float32)
+    scale = torch.tensor(2.5, dtype=torch.float32)
+    ckpt = tmp_path / "coverage_pca.pt"
+    torch.save({"mean": mean, "components": comps, "score_scale": scale,
+                "config": {"arch": "coverage_pca_v1"}}, ckpt)
+    b = _field_batch(B=1, N=2, M=2, K=1, seed=5)
+    m = FieldBaselineModel(g_encoder="baseline", cov_encoder="pca", cov_ckpt=str(ckpt))
+    m.eval()
+    with torch.no_grad():
+        outs = m.field_outputs(b)
+        assert outs["sp_cov"].shape == (1, FIELD_DIM)
+        x = b["spatial_fine"][:, 1].reshape(1, -1)
+        exp = ((x - mean) @ comps.T) / scale
+        assert torch.allclose(outs["sp_cov"], exp, atol=1e-5)
+        # 冻结 PCA 无可训练参数
+        assert sum(p.numel() for p in m.enc_cov.parameters()) == 0
+        # 只改 net_coverage 通道，sp_cov 变化；改其它通道不影响 sp_cov
+        b2 = {k: v.clone() for k, v in b.items()}
+        b2["spatial_fine"][:, 0] += 0.5
+        assert torch.allclose(m.enc_cov(b2), outs["sp_cov"], atol=1e-6)
+        b3 = {k: v.clone() for k, v in b.items()}
+        b3["spatial_fine"][:, 1] += 0.2
+        assert not torch.allclose(m.enc_cov(b3), outs["sp_cov"])
+    # 缺少 ckpt 时报错
+    with pytest.raises(FileNotFoundError):
+        FieldBaselineModel(cov_encoder="pca", cov_ckpt=str(tmp_path / "missing.pt"))
+
+
+def test_coverage_pca_streaming_fit_synthetic(tmp_path):
+    """fit_coverage_pca 的流式中心化随机 SVD 核心（不训练，仅验证 PCA 数学）。"""
+    rng = np.random.default_rng(0)
+    A = rng.standard_normal((32, 3)).astype(np.float32)
+    B = rng.standard_normal((3, 12)).astype(np.float32)
+    X = (A @ B + 0.5).astype(np.float16)
+    p = tmp_path / "x.raw"
+    X.tofile(p)
+    mm = np.memmap(p, dtype=np.float16, mode="r", shape=X.shape)
+    mean, comps, svals, total_energy, score_scale = fp._fit_streaming(
+        mm, 3, oversample=3, power_iters=1, seed=0, chunk_size=7, log=lambda s: None)
+    assert mean.shape == (12,) and comps.shape == (3, 12)
+    assert svals.shape == (3,) and total_energy > 0 and score_scale > 0
+    assert np.allclose(comps @ comps.T, np.eye(3), atol=1e-4)
+    # synthetic 数据 rank≈3 + float16 量化噪声：前 3 主成分应解释绝大部分中心化能量
+    assert float(np.sum(svals.astype(np.float64) ** 2) / total_energy) > 0.9
 
 
 def test_field_g_encoder_k0_and_masked_empty():
