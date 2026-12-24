@@ -295,7 +295,7 @@ _WS_KEY: Any = None
 class WorkerState:
     """每个 DataLoader worker（或主进程）持有一份；缓存轨迹表、图模型与当前板。"""
 
-    def __init__(self, cfg: Dict[str, Any]):
+    def __init__(self, cfg: Dict[str, Any], load_traj: bool = True):
         self.cfg = cfg
         self.x_dir = cfg["x_dir"]
         self.traj_dir = cfg["traj_dir"]
@@ -304,22 +304,33 @@ class WorkerState:
         self.backbone = cfg.get("backbone", "multi")
         self.g_encoder = cfg.get("g_encoder", "baseline")
         self.ambiguous_skipped = 0
-        # 轨迹
-        with open(os.path.join(self.traj_dir, "index.json"), encoding="utf-8") as fh:
-            idx = json.load(fh)
-        self.board_meta = {m["board"]: m for m in idx["boards"]}
-        with np.load(os.path.join(self.traj_dir, "expert_orders.npz"), allow_pickle=False) as z:
-            self.e_ptr = z["ptr"].astype(np.int64)
-            self.e_comp = z["comp"].astype(np.int64)
-        with np.load(os.path.join(self.traj_dir, "dqn_actions.npz"), allow_pickle=False) as z:
-            self.a_ptr = z["ptr"].astype(np.int64)
-            self.a_x = z["x"].astype(np.float32)
-            self.a_y = z["y"].astype(np.float32)
-            self.a_rot = z["rot"].astype(np.int64)
-            # 每步动作数组按放置步顺序存储；comp[t] 是第 t 步放置的节点索引
-            self.a_comp = z["comp"].astype(np.int64) if "comp" in z.files else None
+        # 轨迹（离线训练需要；仅做特征构造的动态负样本生成器可 load_traj=False）
+        if load_traj:
+            with open(os.path.join(self.traj_dir, "index.json"), encoding="utf-8") as fh:
+                idx = json.load(fh)
+            self.board_meta = {m["board"]: m for m in idx["boards"]}
+            with np.load(os.path.join(self.traj_dir, "expert_orders.npz"), allow_pickle=False) as z:
+                self.e_ptr = z["ptr"].astype(np.int64)
+                self.e_comp = z["comp"].astype(np.int64)
+            with np.load(os.path.join(self.traj_dir, "dqn_actions.npz"), allow_pickle=False) as z:
+                self.a_ptr = z["ptr"].astype(np.int64)
+                self.a_x = z["x"].astype(np.float32)
+                self.a_y = z["y"].astype(np.float32)
+                self.a_rot = z["rot"].astype(np.int64)
+                # 每步动作数组按放置步顺序存储；comp[t] 是第 t 步放置的节点索引
+                self.a_comp = z["comp"].astype(np.int64) if "comp" in z.files else None
+            self.pos_of = {b: i for i, b in enumerate(idx["board_order"])}
+        else:
+            self.board_meta = {}
+            self.e_ptr = np.zeros((0,), dtype=np.int64)
+            self.e_comp = np.zeros((0,), dtype=np.int64)
+            self.a_ptr = np.zeros((0,), dtype=np.int64)
+            self.a_x = np.zeros((0,), dtype=np.float32)
+            self.a_y = np.zeros((0,), dtype=np.float32)
+            self.a_rot = np.zeros((0,), dtype=np.int64)
+            self.a_comp = None
+            self.pos_of = {}
         self._neg_cache: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-        self.pos_of = {b: i for i, b in enumerate(idx["board_order"])}
         self._boards: "OrderedDict[str, BoardData]" = OrderedDict()
         self._g_model = None
         self._field_g_model = None
@@ -1717,6 +1728,210 @@ def _write_readme(out: str, cfg: Dict[str, Any], results: Dict[str, Any]) -> Non
 # ===================== main =====================
 
 
+def _q_model_cfg(args, cov_ckpt: Optional[str]) -> Dict[str, Any]:
+    return {
+        "g_encoder": str(args.g_encoder),
+        "cov_encoder": str(args.cov_encoder),
+        "cov_ckpt": cov_ckpt,
+        "field_mode": str(args.field_mode),
+        "zero_fields": sorted(set(args.zero_fields or [])),
+        "raw_n_slots": int(args.raw_n_slots),
+        "raw_m_slots": int(args.raw_m_slots),
+        "raw_k_slots": int(args.raw_k_slots),
+    }
+
+
+def _make_q_gen_spec(args, x_dir: str, split_file: str, cov_ckpt: Optional[str],
+                     graph_ckpt: Optional[str], graph_dim: int) -> Dict[str, Any]:
+    mcfg = _q_model_cfg(args, cov_ckpt)
+    g_enc = mcfg["g_encoder"]
+    ws_cfg = {
+        "x_dir": os.path.abspath(x_dir),
+        "traj_dir": "",
+        "split_file": os.path.abspath(split_file),
+        "backbone": "field",
+        "g_encoder": g_enc,
+        "cov_encoder": mcfg["cov_encoder"],
+        "cov_ckpt": cov_ckpt,
+        "field_mode": mcfg["field_mode"],
+        "zero_fields": mcfg["zero_fields"],
+        "graph_branch": "none",
+        "graph_ckpt": os.path.abspath(graph_ckpt) if graph_ckpt else None,
+        "graph_dim": int(graph_dim),
+        "raw_n_slots": int(args.raw_n_slots),
+        "raw_m_slots": int(args.raw_m_slots),
+        "raw_k_slots": int(args.raw_k_slots),
+        "sampling": "matched_progress",
+        "seed": int(args.seed),
+        "eval_seed": int(args.eval_seed),
+        "workers": 0,
+    }
+    return {
+        "x_dir": os.path.abspath(x_dir),
+        "cache_dir": os.path.abspath(args.q_cache_dir),
+        "dqn_ckpt": os.path.abspath(args.q_dqn_ckpt),
+        "model_cfg": mcfg,
+        "ws_cfg": ws_cfg,
+        "graph_ckpt": os.path.abspath(graph_ckpt) if graph_ckpt else None,
+        "lam": float(args.q_lambda),
+        "topk": int(args.q_topk),
+        "seed": int(args.seed),
+        "device": str(args.q_device),
+    }
+
+
+def _prepare_fixed_eval_traj(model, args, groups: Dict[str, List[str]], x_boards: set,
+                             out: str, cov_ckpt: Optional[str], graph_ckpt: Optional[str],
+                             graph_dim: int, split_file: str) -> str:
+    """q_dynamic：用初始冻结模型为 val/test 生成一次固定 Q-guided 轨迹并复用。"""
+    import build_downstream_trajectories_q as qgen
+    eval_traj_dir = os.path.abspath(args.eval_traj_dir or os.path.join(out, "eval_trajectories_q"))
+    eval_boards = sorted((set(groups["val"]) | set(groups["test"])) & x_boards)
+    if not eval_boards:
+        raise RuntimeError("q_dynamic 固定 eval 轨迹没有可用 val/test 板（检查 split/x）")
+    model_cfg = _q_model_cfg(args, cov_ckpt)
+    sd_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    model_tag = qgen.state_dict_fingerprint(sd_cpu)
+    dqn_abs = os.path.abspath(args.q_dqn_ckpt)
+    boards_hash = hashlib.sha256("|".join(eval_boards).encode("utf-8")).hexdigest()
+    expected = {
+        "policy": "q_model", "lam": float(args.q_lambda), "topk": int(args.q_topk),
+        "seed": int(args.seed), "dqn_ckpt": dqn_abs,
+        "dqn_ckpt_sha256": _sha256(dqn_abs), "model_tag": model_tag,
+        "model_cfg": model_cfg, "boards_hash": boards_hash,
+    }
+    idx_path = os.path.join(eval_traj_dir, "index.json")
+    fp_path = os.path.join(eval_traj_dir, "dqn_fingerprint.json")
+    if os.path.isfile(idx_path) and os.path.isfile(fp_path):
+        got = json.load(open(fp_path, encoding="utf-8"))
+        mism = [k for k in expected if got.get(k) != expected[k]]
+        if mism:
+            raise RuntimeError(f"固定 eval 轨迹 fingerprint 不匹配（{mism}）：{eval_traj_dir}；"
+                               f"请换 --eval-traj-dir 或删除旧目录后重生成")
+        print(f"[q_dynamic] 复用固定 eval 轨迹：{eval_traj_dir}（boards={len(eval_boards)}）", flush=True)
+        return eval_traj_dir
+    if os.path.isdir(eval_traj_dir) and os.listdir(eval_traj_dir):
+        raise RuntimeError(f"固定 eval 轨迹目录不完整或缺少 fingerprint：{eval_traj_dir}")
+    os.makedirs(os.path.join(out, "generated_traj"), exist_ok=True)
+    snap_path = os.path.join(out, "generated_traj", "_init_snapshot.pt")
+    torch.save({"state_dict": sd_cpu, "config": model_cfg}, snap_path)
+    spec = _make_q_gen_spec(args, os.path.abspath(args.x_dir), split_file,
+                            cov_ckpt, graph_ckpt, graph_dim)
+    t0 = time.perf_counter()
+    print(f"[q_dynamic] 生成固定 eval 轨迹：boards={len(eval_boards)} "
+          f"workers={args.q_workers} dir={eval_traj_dir}", flush=True)
+    results, errors = qgen.generate_trajectories_for_boards(
+        eval_boards, spec, model_ckpt=snap_path, model_tag=model_tag,
+        workers=int(args.q_workers))
+    fp = dict(expected)
+    fp.update({
+        "dqn_ckpt_sha256": _sha256(dqn_abs), "cache_dir": os.path.abspath(args.q_cache_dir),
+        "x_dir": os.path.abspath(args.x_dir), "boards_hash": boards_hash,
+        "eval_boards": len(eval_boards), "elapsed_s": round(time.perf_counter() - t0, 2),
+    })
+    qgen.write_trajectory_dir(eval_traj_dir, results, errors, fp)
+    print(f"[q_dynamic] 固定 eval 轨迹生成完成：ok={len(results)} errors={len(errors)} "
+          f"elapsed={time.perf_counter() - t0:.1f}s", flush=True)
+    return eval_traj_dir
+
+
+def _train_q_dynamic_epoch(model, opt, opt_dev, train_boards: List[str], cfg: Dict[str, Any],
+                           ep: int, args, out: str,
+                           train_bins_pos: np.ndarray, train_bins_neg: np.ndarray,
+                           train_board_hashes: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
+    """q_dynamic 单个 epoch：按块冻结快照 -> 生成该块负轨迹 -> 训练该块。"""
+    import build_downstream_trajectories_q as qgen
+    model_cfg = {
+        "g_encoder": cfg["g_encoder"], "cov_encoder": cfg["cov_encoder"],
+        "cov_ckpt": cfg.get("cov_ckpt"), "field_mode": cfg["field_mode"],
+        "zero_fields": cfg.get("zero_fields", []),
+        "raw_n_slots": int(cfg["raw_n_slots"]), "raw_m_slots": int(cfg["raw_m_slots"]),
+        "raw_k_slots": int(cfg["raw_k_slots"]),
+    }
+    spec = _make_q_gen_spec(args, cfg["x_dir"], cfg["split_file"], cfg.get("cov_ckpt"),
+                            cfg.get("graph_ckpt"), int(cfg.get("graph_dim", 0)))
+    gen_root = os.path.join(out, "generated_traj")
+    os.makedirs(gen_root, exist_ok=True)
+    snap_path = os.path.join(gen_root, ".snapshot_current.pt")
+    dqn_abs = os.path.abspath(args.q_dqn_ckpt)
+    dqn_sha = _sha256(dqn_abs)
+    block_size = max(1, int(args.q_block_boards))
+    perm = np.random.default_rng(_seed_of(cfg["seed"], "perm", ep)).permutation(len(train_boards))
+    order = [train_boards[i] for i in perm]
+    blocks = [order[i:i + block_size] for i in range(0, len(order), block_size)]
+
+    losses: List[float] = []
+    n_states = 0
+    correct = 0
+    n_errors = 0
+    n_traj = 0
+    for bi, block_boards in enumerate(blocks):
+        # 块边界冻结当前模型参数（下一块训练完后再刷新）
+        sd_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        tag = qgen.state_dict_fingerprint(sd_cpu)
+        torch.save({"state_dict": sd_cpu, "config": model_cfg}, snap_path)
+        tgen = time.perf_counter()
+        results, errors = qgen.generate_trajectories_for_boards(
+            block_boards, spec, model_ckpt=snap_path, model_tag=tag,
+            workers=int(args.q_workers))
+        t_gen = time.perf_counter() - tgen
+        block_dir = os.path.join(gen_root, f"epoch_{ep:02d}", f"block_{bi:04d}")
+        fp = {
+            "policy": "q_model", "lam": float(args.q_lambda), "topk": int(args.q_topk),
+            "seed": int(args.seed), "epoch": int(ep), "block": int(bi),
+            "model_tag": tag, "dqn_ckpt": dqn_abs, "dqn_ckpt_sha256": dqn_sha,
+            "x_dir": cfg["x_dir"], "cache_dir": os.path.abspath(args.q_cache_dir),
+        }
+        qgen.write_trajectory_dir(block_dir, results, errors, fp)
+        n_errors += len(errors)
+        trained = sorted(r["board"] for r in results)
+        n_traj += len(trained)
+        ttr = time.perf_counter()
+        if trained:
+            block_cfg = dict(cfg)
+            block_cfg["traj_dir"] = block_dir
+            block_cfg["workers"] = 0
+            ds = TrainBatches(trained, block_cfg, ep,
+                              boards_per_batch=max(1, args.batch_size // 2))
+            loader = DataLoader(ds, batch_size=None, num_workers=0, persistent_workers=False,
+                                worker_init_fn=_worker_init_fn)
+            model.train()
+            for batch in loader:
+                meta = batch["_meta"]
+                b = _to_device(batch, opt_dev)
+                logits = model(b)
+                y = b["y"]
+                loss = F.binary_cross_entropy_with_logits(logits, y)
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                losses.append(float(loss.item()))
+                with torch.no_grad():
+                    pred = (torch.sigmoid(logits) >= 0.5).float()
+                    correct += int((pred == y).sum().item())
+                n_states += len(meta)
+                for m in meta:
+                    pb = min(PROGRESS_BINS - 1, int(m["progress"] * PROGRESS_BINS))
+                    if m["y"] == 1:
+                        train_bins_pos[pb] += 1
+                    else:
+                        train_bins_neg[pb] += 1
+                    if ep == 1:
+                        h = int(m["hash"])
+                        got = train_board_hashes.get(h)
+                        if got is None:
+                            train_board_hashes[h] = {"y": int(m["y"]), "meta": m,
+                                                     "conflict": False, "other": None}
+                        elif got["y"] != int(m["y"]) and not got["conflict"]:
+                            got["conflict"] = True
+                            got["other"] = m
+        print(f"[q_dynamic ep {ep:02d} block {bi + 1}/{len(blocks)}] "
+              f"boards={len(trained)}/{len(block_boards)} errors={len(errors)} "
+              f"gen={t_gen:.1f}s train={time.perf_counter() - ttr:.1f}s tag={tag[:8]}", flush=True)
+    return {"losses": losses, "n_states": n_states, "correct": correct,
+            "n_errors": n_errors, "n_traj": n_traj, "n_blocks": len(blocks)}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="下游 expert-consistent 二分类（动态样本）")
     ap.add_argument("--x-dir", default=os.path.join("result", "x_all"))
@@ -1761,6 +1976,26 @@ def main() -> int:
     ap.add_argument("--eval-limit-boards", type=int, default=0, help="smoke 用；0=全部")
     ap.add_argument("--strict-missing", action="store_true",
                     help="split 中任何板缺 x 或轨迹就报错退出（默认：排除并记录到 board_leakage_check.json）")
+    ap.add_argument("--neg-source", choices=["traj", "q_dynamic"], default="traj",
+                    help="traj=旧固定轨迹；q_dynamic=按 128 板/块用冻结下游快照 Q=dqn+λ·prob 动态生成负轨迹")
+    ap.add_argument("--q-dqn-ckpt", default=os.path.join("output", "best.pt"),
+                    help="q_dynamic 使用的旧 DQN checkpoint")
+    ap.add_argument("--q-lambda", type=float, default=1e6,
+                    help="q_dynamic 的 λ（Q + λ*sigmoid(logit)）")
+    ap.add_argument("--q-topk", type=int, default=20,
+                    help="q_dynamic 仅对 DQN top-k 合法动作计算下游模型")
+    ap.add_argument("--q-block-boards", type=int, default=128,
+                    help="q_dynamic 每个冻结模型快照生成的板数")
+    ap.add_argument("--q-cache-dir", default=os.path.join("data", "model_cache_text"),
+                    help="q_dynamic 的 PcbModel 缓存目录")
+    ap.add_argument("--q-workers", type=int, default=1,
+                    help="q_dynamic 生成阶段的进程并行数")
+    ap.add_argument("--q-device", default="cpu",
+                    help="q_dynamic 生成评分设备（默认 cpu，避免与训练 GPU 冲突）")
+    ap.add_argument("--init-ckpt", default=None,
+                    help="q_dynamic 暖启动下游 best.pt（同时作为固定 val/test 初始快照）")
+    ap.add_argument("--eval-traj-dir", default=None,
+                    help="q_dynamic 固定 val/test 负轨迹目录（默认 <out>/eval_trajectories_q）")
     args = ap.parse_args()
 
     if args.threads > 0:
@@ -1781,7 +2016,8 @@ def main() -> int:
             return 2
     device = torch.device(args.device)
     x_dir = os.path.abspath(args.x_dir)
-    traj_dir = os.path.abspath(args.traj_dir)
+    legacy_traj_dir = os.path.abspath(args.traj_dir)
+    traj_dir = legacy_traj_dir
     split_file = os.path.abspath(args.split_file)
     out = os.path.abspath(args.out)
     if out == os.path.abspath(ROOT):
@@ -1821,10 +2057,7 @@ def main() -> int:
             graph_ckpt = os.path.join("result", "moco_g_enhanced", "model.pt")
         graph_ckpt = os.path.abspath(graph_ckpt) if graph_ckpt else None
         graph_dim = _graph_dim_of(graph_branch, graph_ckpt)
-    # 读轨迹 index 获取板数
-    with open(os.path.join(traj_dir, "index.json"), encoding="utf-8") as fh:
-        traj_index = json.load(fh)
-    traj_boards = set(traj_index["board_order"])
+    # ---- 基础板表 ----
     x_boards = {f[:-4] for f in os.listdir(os.path.join(x_dir, "boards")) if f.endswith(".npz")}
     groups = _load_split_groups(split_file)
     if args.train_limit_boards:
@@ -1832,16 +2065,68 @@ def main() -> int:
     if args.eval_limit_boards:
         groups["val"] = groups["val"][:args.eval_limit_boards]
         groups["test"] = groups["test"][:args.eval_limit_boards]
-    leak = _leakage_check(groups, traj_boards, x_boards, {}, strict_missing=args.strict_missing)
-    _write_json(os.path.join(out, "audit", "board_leakage_check.json"), leak)
-    if not leak["pass"]:
-        print("board_leakage_check 未通过：", json.dumps(leak, ensure_ascii=False)[:800])
-        return 2
-    # 排除缺 x / 缺轨迹的板（在 board_leakage_check.json 中如实记录）
-    for g in ("train", "val", "test"):
-        groups[g] = sorted(set(groups[g]) & traj_boards & x_boards)
-    leak["used_counts"] = {g: len(v) for g, v in groups.items()}
-    _write_json(os.path.join(out, "audit", "board_leakage_check.json"), leak)
+
+    model_early = None
+    if args.neg_source == "q_dynamic":
+        if backbone != "field":
+            print("--neg-source q_dynamic 仅支持 --backbone field")
+            return 2
+        if args.sampling != "matched_progress":
+            print("--neg-source q_dynamic 仅支持 --sampling matched_progress")
+            return 2
+        q_dqn_path = os.path.abspath(args.q_dqn_ckpt)
+        q_cache = os.path.abspath(args.q_cache_dir)
+        if not os.path.isfile(q_dqn_path):
+            print(f"q_dynamic 需要 DQN checkpoint：{q_dqn_path}")
+            return 2
+        if not os.path.isdir(q_cache):
+            print(f"q_dynamic 需要 PcbModel 缓存目录：{q_cache}")
+            return 2
+        from utils.field_downstream_model import FieldBaselineModel
+        model_early = FieldBaselineModel(
+            g_encoder=args.g_encoder, cov_encoder=args.cov_encoder, cov_ckpt=cov_ckpt,
+            field_mode=args.field_mode, zero_fields=args.zero_fields or [],
+            n_slots=int(args.raw_n_slots), m_slots=int(args.raw_m_slots),
+            k_slots=int(args.raw_k_slots), field_dim=128).to(device)
+        if args.init_ckpt:
+            init_path = os.path.abspath(args.init_ckpt)
+            if not os.path.isfile(init_path):
+                print(f"--init-ckpt 不存在：{init_path}")
+                return 2
+            init_blob = torch.load(init_path, map_location="cpu", weights_only=False)
+            init_sd = init_blob["state_dict"] if isinstance(init_blob, dict) and "state_dict" in init_blob else init_blob
+            model_early.load_state_dict(init_sd)
+            print(f"[q_dynamic] 暖启动加载：{init_path}", flush=True)
+        traj_dir = _prepare_fixed_eval_traj(
+            model_early, args, groups, x_boards, out, cov_ckpt, graph_ckpt, graph_dim, split_file)
+    # 读轨迹 index 获取板数（动态模式读固定 eval 轨迹目录）
+    with open(os.path.join(traj_dir, "index.json"), encoding="utf-8") as fh:
+        traj_index = json.load(fh)
+    traj_boards = set(traj_index["board_order"])
+    if args.neg_source == "q_dynamic":
+        leak_traj = set(traj_boards) | (set(groups["train"]) & x_boards)
+        leak = _leakage_check(groups, leak_traj, x_boards, {}, strict_missing=args.strict_missing)
+        _write_json(os.path.join(out, "audit", "board_leakage_check.json"), leak)
+        if not leak["pass"]:
+            print("board_leakage_check 未通过：", json.dumps(leak, ensure_ascii=False)[:800])
+            return 2
+        groups["train"] = sorted(set(groups["train"]) & x_boards)
+        groups["val"] = sorted(set(groups["val"]) & traj_boards & x_boards)
+        groups["test"] = sorted(set(groups["test"]) & traj_boards & x_boards)
+        leak["used_counts"] = {g: len(v) for g, v in groups.items()}
+        leak["train_traj_note"] = "q_dynamic: train 负轨迹按块动态生成，不预先固化到 eval 轨迹目录"
+        _write_json(os.path.join(out, "audit", "board_leakage_check.json"), leak)
+    else:
+        leak = _leakage_check(groups, traj_boards, x_boards, {}, strict_missing=args.strict_missing)
+        _write_json(os.path.join(out, "audit", "board_leakage_check.json"), leak)
+        if not leak["pass"]:
+            print("board_leakage_check 未通过：", json.dumps(leak, ensure_ascii=False)[:800])
+            return 2
+        # 排除缺 x / 缺轨迹的板（在 board_leakage_check.json 中如实记录）
+        for g in ("train", "val", "test"):
+            groups[g] = sorted(set(groups[g]) & traj_boards & x_boards)
+        leak["used_counts"] = {g: len(v) for g, v in groups.items()}
+        _write_json(os.path.join(out, "audit", "board_leakage_check.json"), leak)
 
     cfg: Dict[str, Any] = {
         "x_dir": x_dir, "traj_dir": traj_dir, "split_file": split_file,
@@ -1907,6 +2192,8 @@ def main() -> int:
     config = dict(vars(args))
     config.update({
         "x_dir": x_dir, "traj_dir": traj_dir, "split_file": split_file,
+        "legacy_traj_dir": legacy_traj_dir,
+        "eval_traj_dir": traj_dir if args.neg_source == "q_dynamic" else None,
         "out": out, "backbone": backbone, "graph_branch": graph_branch,
         "g_encoder": args.g_encoder, "cov_encoder": args.cov_encoder,
         "cov_ckpt": cov_ckpt, "field_mode": args.field_mode,
@@ -1924,6 +2211,7 @@ def main() -> int:
     data_manifest = {
         "x_dir": x_dir, "n_x_boards": len(x_boards),
         "traj_dir": traj_dir, "n_traj_boards": len(traj_boards),
+        "legacy_traj_dir": legacy_traj_dir,
         "trajectory_index_summary": {k: traj_index.get(k) for k in
                                      ("mode", "mode_counts", "n_boards", "n_errors", "generated_at")},
         "traj_fingerprint": json.load(open(traj_fp, encoding="utf-8")) if os.path.isfile(traj_fp) else None,
@@ -1932,7 +2220,9 @@ def main() -> int:
     }
     _write_json(os.path.join(out, "data_manifest.json"), data_manifest)
 
-    if backbone == "raw_x":
+    if model_early is not None:
+        model = model_early
+    elif backbone == "raw_x":
         model = RawXLinear(int(args.raw_n_slots), int(args.raw_m_slots),
                            int(args.raw_k_slots)).to(device)
     elif backbone == "field":
@@ -1972,42 +2262,50 @@ def main() -> int:
 
     for ep in range(1, args.epochs + 1):
         te = time.perf_counter()
-        ds = TrainBatches(groups["train"], cfg, ep, boards_per_batch=max(1, args.batch_size // 2))
-        loader = DataLoader(ds, batch_size=None, num_workers=int(args.workers),
-                            persistent_workers=False, worker_init_fn=_worker_init_fn)
-        model.train()
-        losses = []
-        n_states = 0
-        correct = 0
-        for batch in loader:
-            meta = batch["_meta"]
-            b = _to_device(batch, device)
-            logits = model(b)
-            y = b["y"]
-            loss = F.binary_cross_entropy_with_logits(logits, y)
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
-            losses.append(float(loss.item()))
-            with torch.no_grad():
-                pred = (torch.sigmoid(logits) >= 0.5).float()
-                correct += int((pred == y).sum().item())
-            n_states += len(meta)
-            for m in meta:
-                bi = min(PROGRESS_BINS - 1, int(m["progress"] * PROGRESS_BINS))
-                if m["y"] == 1:
-                    train_bins_pos[bi] += 1
-                else:
-                    train_bins_neg[bi] += 1
-                if ep == 1:
-                    h = int(m["hash"])
-                    got = train_board_hashes.get(h)
-                    if got is None:
-                        train_board_hashes[h] = {"y": int(m["y"]), "meta": m,
-                                                 "conflict": False, "other": None}
-                    elif got["y"] != int(m["y"]) and not got["conflict"]:
-                        got["conflict"] = True
-                        got["other"] = m
+        if args.neg_source == "q_dynamic":
+            stat = _train_q_dynamic_epoch(
+                model, opt, device, groups["train"], cfg, ep, args, out,
+                train_bins_pos, train_bins_neg, train_board_hashes)
+            losses = stat["losses"]
+            n_states = stat["n_states"]
+            correct = stat["correct"]
+        else:
+            ds = TrainBatches(groups["train"], cfg, ep, boards_per_batch=max(1, args.batch_size // 2))
+            loader = DataLoader(ds, batch_size=None, num_workers=int(args.workers),
+                                persistent_workers=False, worker_init_fn=_worker_init_fn)
+            model.train()
+            losses = []
+            n_states = 0
+            correct = 0
+            for batch in loader:
+                meta = batch["_meta"]
+                b = _to_device(batch, device)
+                logits = model(b)
+                y = b["y"]
+                loss = F.binary_cross_entropy_with_logits(logits, y)
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                losses.append(float(loss.item()))
+                with torch.no_grad():
+                    pred = (torch.sigmoid(logits) >= 0.5).float()
+                    correct += int((pred == y).sum().item())
+                n_states += len(meta)
+                for m in meta:
+                    bi = min(PROGRESS_BINS - 1, int(m["progress"] * PROGRESS_BINS))
+                    if m["y"] == 1:
+                        train_bins_pos[bi] += 1
+                    else:
+                        train_bins_neg[bi] += 1
+                    if ep == 1:
+                        h = int(m["hash"])
+                        got = train_board_hashes.get(h)
+                        if got is None:
+                            train_board_hashes[h] = {"y": int(m["y"]), "meta": m,
+                                                     "conflict": False, "other": None}
+                        elif got["y"] != int(m["y"]) and not got["conflict"]:
+                            got["conflict"] = True
+                            got["other"] = m
         tr_loss = float(np.mean(losses)) if losses else float("nan")
         tr_acc = correct / max(n_states, 1)
         t_train = time.perf_counter() - te

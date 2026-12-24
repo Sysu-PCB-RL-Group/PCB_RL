@@ -76,6 +76,17 @@ def main() -> int:
     ap.add_argument("--downstream-batch-size", type=int, default=64)
     ap.add_argument("--downstream-eval-batch-size", type=int, default=128)
     ap.add_argument("--downstream-lr", type=float, default=1e-3)
+    ap.add_argument("--downstream-neg-source", choices=["traj", "q_dynamic"], default="traj",
+                    help="traj=旧固定轨迹；q_dynamic=动态困难负样本")
+    ap.add_argument("--q-dqn-ckpt", default=os.path.join("output", "best.pt"))
+    ap.add_argument("--q-lambda", type=float, default=1e6)
+    ap.add_argument("--q-topk", type=int, default=20)
+    ap.add_argument("--q-block-boards", type=int, default=128)
+    ap.add_argument("--q-cache-dir", default=os.path.join("data", "model_cache_text"))
+    ap.add_argument("--q-workers", type=int, default=1)
+    ap.add_argument("--q-device", default="cpu")
+    ap.add_argument("--init-ckpt", default=None)
+    ap.add_argument("--eval-traj-dir", default=None)
     ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -153,6 +164,21 @@ def main() -> int:
             cmd += ["--graph-ckpt", vgae_model]
         if use_cov:
             cmd += ["--cov-ckpt", cov_model]
+        if args.downstream_neg_source == "q_dynamic":
+            cmd += [
+                "--neg-source", "q_dynamic",
+                "--q-dqn-ckpt", _abs(args.q_dqn_ckpt),
+                "--q-lambda", str(args.q_lambda),
+                "--q-topk", str(args.q_topk),
+                "--q-block-boards", str(args.q_block_boards),
+                "--q-cache-dir", _abs(args.q_cache_dir),
+                "--q-workers", str(args.q_workers),
+                "--q-device", str(args.q_device),
+            ]
+            if args.init_ckpt:
+                cmd += ["--init-ckpt", _abs(args.init_ckpt)]
+            if args.eval_traj_dir:
+                cmd += ["--eval-traj-dir", _abs(args.eval_traj_dir)]
         cmds.append(("downstream", "downstream", cmd,
                      os.path.join(downstream_out, "train", "best.pt")))
 
